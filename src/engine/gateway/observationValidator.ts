@@ -22,15 +22,59 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const ISO_8601_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 
 const CREDENTIAL_PREFIX_REGEX =
-  /(^|[-_.:])(sk|pk|rk|ghp|gho|ghu|ghs|ghr|glpat|xox[baprs]|pat|jwt)[-_]/i;
+  /(^|[-_.:])(sk|pk|rk|ghp|gho|ghu|ghs|ghr|glpat|xox[baprs]|pat|jwt)[-_.:]/i;
 const CLOUD_KEY_REGEX = /(akia|asia)[0-9a-z]{12,}|aiza[0-9a-z_-]{16,}/i;
 const SENSITIVE_KEYWORD_REGEX =
   /(^|[-_.:])(password|passwd|pwd|secret|apikey|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|bearer|credential|private[-_]?key|token|otp|cvv|ssn)($|[-_.:0-9])/i;
 const LONG_OPAQUE_RUN_REGEX = /[A-Za-z0-9]{28,}/;
+const SEPARATOR_HEX_RUN_REGEX = /^[0-9a-f]{24,}$/i;
+const CREDENTIAL_SPLIT_REGEX =
+  /(^|[-_.:])(sk|pk|rk|ghp|gho|ghu|ghs|ghr|glpat|xox[baprs]|pat|jwt)([-_.:](live|test|prod|dev|key|api))?[-_.:][a-z0-9]{8,}/i;
+
+function computeShannonEntropy(str: string): number {
+  if (str.length === 0) return 0;
+  const counts = new Map<string, number>();
+  for (const ch of str) {
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  }
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / str.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+function hasHighEntropySecretPattern(value: string): boolean {
+  const compact = value.replace(/[._:-]/g, '');
+  if (compact.length < 24) return false;
+  if (SEPARATOR_HEX_RUN_REGEX.test(compact)) return true;
+
+  const hasLower = /[a-z]/.test(compact);
+  const hasUpper = /[A-Z]/.test(compact);
+  const hasDigit = /[0-9]/.test(compact);
+  const classCount = (hasLower ? 1 : 0) + (hasUpper ? 1 : 0) + (hasDigit ? 1 : 0);
+
+  if (classCount >= 2 && computeShannonEntropy(compact) >= 3.6) {
+    // Allow readable descriptive lowercase+single-digit labels (e.g. policy names with words),
+    // but flag token-like strings with multiple digits or mixed casing.
+    const digitCount = (compact.match(/[0-9]/g) ?? []).length;
+    if (hasUpper || digitCount >= 3) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export const FALLBACK_SESSION_ID = 'invalid-session';
 export const FALLBACK_OBSERVATION_ID = 'invalid-observation';
 export const FALLBACK_POLICY_VERSION = 'invalid-policy-version';
+
+const SNAPSHOT_KEYS: ReadonlyArray<keyof CanonicalPolicySnapshot> = [
+  'policy',
+  'canonicalJson',
+  'fingerprint',
+];
 
 const POLICY_KEYS: ReadonlyArray<keyof PrivacyPolicyConfig> = [
   'protectApiKeys',
@@ -81,9 +125,11 @@ export function validateSafeIdentifier(
   if (!isUuid) {
     if (
       CREDENTIAL_PREFIX_REGEX.test(value) ||
+      CREDENTIAL_SPLIT_REGEX.test(value) ||
       CLOUD_KEY_REGEX.test(value) ||
       SENSITIVE_KEYWORD_REGEX.test(value) ||
-      LONG_OPAQUE_RUN_REGEX.test(value)
+      LONG_OPAQUE_RUN_REGEX.test(value) ||
+      hasHighEntropySecretPattern(value)
     ) {
       return {
         ok: false,
@@ -111,6 +157,47 @@ export function sanitizeIdentifierForOutput(
 ): string {
   const check = validateSafeIdentifier(value, fieldName);
   return check.ok ? check.value : fallback;
+}
+
+export function validateSafeCapturedAt(
+  value: unknown
+): { ok: true; value: string } | { ok: false; code: GatewayFailureReasonCode; message: string } {
+  if (typeof value !== 'string' || !ISO_8601_REGEX.test(value)) {
+    return {
+      ok: false,
+      code: 'INVALID_OBSERVATION_METADATA',
+      message: 'Observation requires a valid ISO-8601 capturedAt timestamp.',
+    };
+  }
+  const parsedMs = Date.parse(value);
+  if (Number.isNaN(parsedMs)) {
+    return {
+      ok: false,
+      code: 'INVALID_OBSERVATION_METADATA',
+      message: 'Observation requires a valid ISO-8601 capturedAt timestamp.',
+    };
+  }
+  // Reject calendar rollover dates such as 2026-02-31T00:00:00Z
+  const datePart = value.slice(0, 10);
+  const [y, m, d] = datePart.split('-').map(Number);
+  const checkDate = new Date(Date.UTC(y, m - 1, d));
+  if (
+    checkDate.getUTCFullYear() !== y ||
+    checkDate.getUTCMonth() !== m - 1 ||
+    checkDate.getUTCDate() !== d
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_OBSERVATION_METADATA',
+      message: 'Observation requires a valid ISO-8601 capturedAt timestamp.',
+    };
+  }
+  return { ok: true, value };
+}
+
+export function sanitizeCapturedAtForOutput(value: unknown): string {
+  const check = validateSafeCapturedAt(value);
+  return check.ok ? check.value : '';
 }
 
 // Minimal pure-TypeScript SHA-256 (UTF-8) so policy fingerprinting is deterministic,
@@ -243,12 +330,24 @@ export function verifyCanonicalPolicySnapshot(
   if (!isStrictPlainObject(snapshot)) {
     return { ok: false, message: 'Policy snapshot must be a plain object.' };
   }
-  if (
-    !Object.prototype.hasOwnProperty.call(snapshot, 'policy') ||
-    !Object.prototype.hasOwnProperty.call(snapshot, 'canonicalJson') ||
-    !Object.prototype.hasOwnProperty.call(snapshot, 'fingerprint')
-  ) {
-    return { ok: false, message: 'Policy snapshot is missing required own properties.' };
+
+  // Reject unexpected symbol keys on outer snapshot wrapper
+  if (Object.getOwnPropertySymbols(snapshot).length > 0) {
+    return { ok: false, message: 'Policy snapshot wrapper contains unsupported symbol keys.' };
+  }
+
+  // Reject unexpected own properties (enumerable or non-enumerable) on outer wrapper
+  const ownNames = Object.getOwnPropertyNames(snapshot);
+  for (const key of ownNames) {
+    if (!SNAPSHOT_KEYS.includes(key as keyof CanonicalPolicySnapshot)) {
+      return { ok: false, message: 'Policy snapshot wrapper contains an unexpected field.' };
+    }
+  }
+
+  for (const key of SNAPSHOT_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(snapshot, key)) {
+      return { ok: false, message: 'Policy snapshot is missing required own properties.' };
+    }
   }
 
   const policyDesc = Object.getOwnPropertyDescriptor(snapshot, 'policy');
@@ -256,14 +355,17 @@ export function verifyCanonicalPolicySnapshot(
   const fpDesc = Object.getOwnPropertyDescriptor(snapshot, 'fingerprint');
   if (
     !policyDesc ||
-    policyDesc.get ||
-    policyDesc.set ||
+    policyDesc.get !== undefined ||
+    policyDesc.set !== undefined ||
+    !('value' in policyDesc) ||
     !jsonDesc ||
-    jsonDesc.get ||
-    jsonDesc.set ||
+    jsonDesc.get !== undefined ||
+    jsonDesc.set !== undefined ||
+    !('value' in jsonDesc) ||
     !fpDesc ||
-    fpDesc.get ||
-    fpDesc.set
+    fpDesc.get !== undefined ||
+    fpDesc.set !== undefined ||
+    !('value' in fpDesc)
   ) {
     return { ok: false, message: 'Policy snapshot cannot use accessor properties.' };
   }
@@ -390,17 +492,8 @@ export function validateObservationInput(
   const obsCheck = validateSafeIdentifier(input.observationId, 'observationId');
   if (!obsCheck.ok) return obsCheck;
 
-  if (
-    typeof input.capturedAt !== 'string' ||
-    !ISO_8601_REGEX.test(input.capturedAt) ||
-    Number.isNaN(Date.parse(input.capturedAt))
-  ) {
-    return {
-      ok: false,
-      code: 'INVALID_OBSERVATION_METADATA',
-      message: 'Observation requires a valid ISO-8601 capturedAt timestamp.',
-    };
-  }
+  const capturedAtCheck = validateSafeCapturedAt(input.capturedAt);
+  if (!capturedAtCheck.ok) return capturedAtCheck;
 
   const policyVerCheck = validateSafeIdentifier(input.policyVersion, 'policyVersion');
   if (!policyVerCheck.ok) return policyVerCheck;

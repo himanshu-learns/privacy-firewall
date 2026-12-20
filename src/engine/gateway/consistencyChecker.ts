@@ -10,6 +10,7 @@ import {
   FALLBACK_OBSERVATION_ID,
   FALLBACK_POLICY_VERSION,
   FALLBACK_SESSION_ID,
+  validateSafeCapturedAt,
   validateSafeIdentifier,
 } from './observationValidator';
 import type {
@@ -196,6 +197,7 @@ export function buildCombinedDetectionMetadata(
 export function verifyGatewayMetadataIsPrivacySafe(payload: {
   sessionId?: string;
   observationId?: string;
+  capturedAt?: string;
   policyVersion?: string;
   combinedDetectionMetadata: CombinedDetectionMetadata;
   visualNote?: string;
@@ -228,6 +230,15 @@ export function verifyGatewayMetadataIsPrivacySafe(payload: {
       };
     }
   }
+  if (payload.capturedAt !== undefined && payload.capturedAt !== '') {
+    const check = validateSafeCapturedAt(payload.capturedAt);
+    if (!check.ok) {
+      return {
+        ok: false,
+        reason: 'Gateway metadata verification rejected an invalid capturedAt timestamp.',
+      };
+    }
+  }
   if (payload.policyVersion !== undefined && !safePlaceholders.has(payload.policyVersion)) {
     const check = validateSafeIdentifier(payload.policyVersion, 'policyVersion');
     if (!check.ok) {
@@ -241,6 +252,7 @@ export function verifyGatewayMetadataIsPrivacySafe(payload: {
   const serialized = JSON.stringify({
     sessionId: payload.sessionId,
     observationId: payload.observationId,
+    capturedAt: payload.capturedAt,
     policyVersion: payload.policyVersion,
     combinedDetectionMetadata: payload.combinedDetectionMetadata,
     visualNote: payload.visualNote,

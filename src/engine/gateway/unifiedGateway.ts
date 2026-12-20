@@ -10,7 +10,10 @@ import type {
   VerificationStatus,
 } from '../types';
 import { sanitizeRawAccessibilityTree } from '../accessibility/accessibilityEngine';
-import type { AccessibilityProcessingResult } from '../accessibility/types';
+import type {
+  AccessibilityFailureReasonCode,
+  AccessibilityProcessingResult,
+} from '../accessibility/types';
 import {
   buildCombinedDetectionMetadata,
   createEmptyCombinedMetadata,
@@ -20,6 +23,8 @@ import {
   FALLBACK_OBSERVATION_ID,
   FALLBACK_POLICY_VERSION,
   FALLBACK_SESSION_ID,
+  isStrictPlainObject,
+  sanitizeCapturedAtForOutput,
   sanitizeIdentifierForOutput,
   validateObservationInput,
   verifyCanonicalPolicySnapshot,
@@ -45,6 +50,165 @@ export const DEFAULT_GATEWAY_TIMEOUT_MS = 45_000;
 export const MIN_RESIDUAL_OCR_CONFIDENCE = 45;
 
 const WITHHELD_NOTE = '[Withheld due to metadata privacy verification failure]';
+
+const ALLOWED_SENSITIVE_CATEGORIES: ReadonlySet<string> = new Set<SensitiveCategory>([
+  'email',
+  'phone',
+  'bank_account',
+  'payment_card',
+  'api_key',
+  'ip_address',
+]);
+
+const ALLOWED_VERIFICATION_STATUSES: ReadonlySet<string> = new Set<VerificationStatus>([
+  'VERIFIED',
+  'INSUFFICIENT_COVERAGE',
+  'REVIEW_REQUIRED',
+  'FAILED',
+]);
+
+const ALLOWED_ACCESSIBILITY_FAILURE_CODES: ReadonlySet<string> = new Set<AccessibilityFailureReasonCode>([
+  'INVALID_SCHEMA',
+  'EMPTY_TREE',
+  'NO_INSPECTABLE_FIELDS',
+  'CIRCULAR_REFERENCE',
+  'MAX_DEPTH_EXCEEDED',
+  'MAX_NODES_EXCEEDED',
+  'MAX_FIELD_LENGTH_EXCEEDED',
+  'UNINSPECTABLE_UNKNOWN_FIELDS',
+  'SHADOWED_ALIAS_CONFLICT',
+  'INVALID_ATTRIBUTE',
+  'INVALID_STATES',
+  'INVALID_BOUNDS',
+  'DUPLICATE_NODE_ID',
+  'SENSITIVE_RELATIONSHIP_ID',
+  'SENSITIVE_EXTRA_KEY',
+  'SENSITIVE_STRUCTURAL_IDENTIFIER',
+  'SEMANTIC_BYPASS_BLOCKED',
+  'MANUAL_OVERRIDE_UNMASKED',
+  'ECHOED_SHORT_SECRET',
+  'UNMASKED_UNCERTAIN',
+  'VERIFICATION_FAILED',
+  'UNEXPECTED_ERROR',
+]);
+
+function isAllowedCategory(value: unknown): value is SensitiveCategory {
+  return typeof value === 'string' && ALLOWED_SENSITIVE_CATEGORIES.has(value);
+}
+
+function isAllowedA11yFailureCode(value: unknown): value is AccessibilityFailureReasonCode {
+  return typeof value === 'string' && ALLOWED_ACCESSIBILITY_FAILURE_CODES.has(value);
+}
+
+function isValidBoundingBox(box: unknown): box is BoundingBox {
+  if (!box || typeof box !== 'object') return false;
+  const b = box as Record<string, unknown>;
+  return (
+    typeof b.x0 === 'number' &&
+    typeof b.y0 === 'number' &&
+    typeof b.x1 === 'number' &&
+    typeof b.y1 === 'number' &&
+    Number.isFinite(b.x0) &&
+    Number.isFinite(b.y0) &&
+    Number.isFinite(b.x1) &&
+    Number.isFinite(b.y1) &&
+    b.x1 > b.x0 &&
+    b.y1 > b.y0
+  );
+}
+
+function validateVisualAdapterEnvelope(
+  env: unknown
+): { ok: true } | { ok: false; reason: string } {
+  if (!isStrictPlainObject(env)) {
+    return { ok: false, reason: 'Visual adapter response envelope was not a plain object.' };
+  }
+  if (
+    typeof env.observationId !== 'string' ||
+    typeof env.policyVersion !== 'string' ||
+    typeof env.policyFingerprint !== 'string'
+  ) {
+    return { ok: false, reason: 'Visual adapter envelope is missing required string bindings.' };
+  }
+  const res = env.result;
+  if (!res || typeof res !== 'object') {
+    return { ok: false, reason: 'Visual adapter response is missing result payload.' };
+  }
+  const r = res as Record<string, unknown>;
+  if (typeof r.verificationStatus !== 'string' || !ALLOWED_VERIFICATION_STATUSES.has(r.verificationStatus)) {
+    return { ok: false, reason: 'Visual adapter returned an unrecognized verificationStatus.' };
+  }
+  if (typeof r.verified !== 'boolean') {
+    return { ok: false, reason: 'Visual adapter returned a non-boolean verified flag.' };
+  }
+  if (!Array.isArray(r.categoriesDetected) || !r.categoriesDetected.every(isAllowedCategory)) {
+    return { ok: false, reason: 'Visual adapter returned an unrecognized sensitive category.' };
+  }
+  if (!Array.isArray(r.detections)) {
+    return { ok: false, reason: 'Visual adapter returned invalid detections metadata.' };
+  }
+  for (const det of r.detections) {
+    if (!det || typeof det !== 'object') {
+      return { ok: false, reason: 'Visual adapter returned a malformed detection entry.' };
+    }
+    const d = det as Record<string, unknown>;
+    if (!isAllowedCategory(d.category)) {
+      return { ok: false, reason: 'Visual adapter returned an unrecognized detection category.' };
+    }
+    if (d.certainty !== 'confirmed' && d.certainty !== 'uncertain') {
+      return { ok: false, reason: 'Visual adapter returned an invalid detection certainty.' };
+    }
+  }
+  return { ok: true };
+}
+
+function validateAccessibilityAdapterEnvelope(
+  env: unknown
+): { ok: true } | { ok: false; reason: string } {
+  if (!isStrictPlainObject(env)) {
+    return { ok: false, reason: 'Accessibility adapter response envelope was not a plain object.' };
+  }
+  if (
+    typeof env.observationId !== 'string' ||
+    typeof env.policyVersion !== 'string' ||
+    typeof env.policyFingerprint !== 'string'
+  ) {
+    return { ok: false, reason: 'Accessibility adapter envelope is missing required string bindings.' };
+  }
+  const res = env.result;
+  if (!res || typeof res !== 'object') {
+    return { ok: false, reason: 'Accessibility adapter response is missing result payload.' };
+  }
+  const r = res as Record<string, unknown>;
+  if (typeof r.verificationStatus !== 'string' || !ALLOWED_VERIFICATION_STATUSES.has(r.verificationStatus)) {
+    return { ok: false, reason: 'Accessibility adapter returned an unrecognized verificationStatus.' };
+  }
+  if (typeof r.verified !== 'boolean' || typeof r.exportable !== 'boolean') {
+    return { ok: false, reason: 'Accessibility adapter returned non-boolean verification flags.' };
+  }
+  if (r.failureReasonCode !== undefined && !isAllowedA11yFailureCode(r.failureReasonCode)) {
+    return { ok: false, reason: 'Accessibility adapter returned an unrecognized failureReasonCode.' };
+  }
+  if (!Array.isArray(r.categoriesDetected) || !r.categoriesDetected.every(isAllowedCategory)) {
+    return { ok: false, reason: 'Accessibility adapter returned an unrecognized sensitive category.' };
+  }
+  if (!Array.isArray(r.detections)) {
+    return { ok: false, reason: 'Accessibility adapter returned invalid detections metadata.' };
+  }
+  for (const det of r.detections) {
+    if (!det || typeof det !== 'object') {
+      return { ok: false, reason: 'Accessibility adapter returned a malformed detection entry.' };
+    }
+    const d = det as Record<string, unknown>;
+    if (!isAllowedCategory(d.category)) {
+      return { ok: false, reason: 'Accessibility adapter returned an unrecognized detection category.' };
+    }
+    if (d.certainty !== 'confirmed' && d.certainty !== 'uncertain') {
+      return { ok: false, reason: 'Accessibility adapter returned an invalid detection certainty.' };
+    }
+  }
+  return { ok: true };
+}
 
 /**
  * Fixed gateway-authored notes keyed strictly by enumerated status values.
@@ -223,10 +387,13 @@ export async function enqueueOcrWorkWithControl<T>(
   });
   ocrQueueTail = slotDone;
 
-  // Wait for previous slot OR immediate cancellation of this queued caller
+  // Wait for previous slot OR immediate cancellation of this queued caller.
+  // CRITICAL: When cancelled while waiting, B MUST hold its slot until `prevTail`
+  // settles (`prevTail.then(releaseSlot, releaseSlot)`) so later job C can NEVER
+  // overlap still-running predecessor job A.
   await new Promise<void>((resolve, reject) => {
     if (options.signal?.aborted) {
-      releaseSlot();
+      prevTail.then(releaseSlot, releaseSlot);
       reject(new Error('PROCESSING_CANCELLED: Queued OCR work cancelled before start.'));
       return;
     }
@@ -234,7 +401,7 @@ export async function enqueueOcrWorkWithControl<T>(
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      releaseSlot();
+      prevTail.then(releaseSlot, releaseSlot);
       reject(new Error('PROCESSING_CANCELLED: Queued OCR work cancelled before start.'));
     };
     options.signal?.addEventListener('abort', onAbort, { once: true });
@@ -513,11 +680,33 @@ function areAllOriginalWordBoxesCoveredByMasks(
   originalOcrStats: OriginalOcrCoverageStats | undefined,
   detections: ReadonlyArray<DetectionRecord>
 ): { known: boolean; allCovered: boolean } {
-  if (!originalOcrStats || originalOcrStats.wordBoxes.length === 0) {
+  if (!originalOcrStats) {
     return { known: false, allCovered: false };
   }
+  if (
+    !Number.isInteger(originalOcrStats.totalWords) ||
+    originalOcrStats.totalWords <= 0 ||
+    !Array.isArray(originalOcrStats.wordBoxes) ||
+    originalOcrStats.wordBoxes.length !== originalOcrStats.totalWords
+  ) {
+    return { known: false, allCovered: false };
+  }
+
+  // Validate every original word box (finite coordinates, positive dimensions, no duplicates)
+  const seenBoxKeys = new Set<string>();
+  for (const wb of originalOcrStats.wordBoxes) {
+    if (!isValidBoundingBox(wb)) {
+      return { known: false, allCovered: false };
+    }
+    const key = `${wb.x0},${wb.y0},${wb.x1},${wb.y1}`;
+    if (seenBoxKeys.has(key)) {
+      return { known: false, allCovered: false };
+    }
+    seenBoxKeys.add(key);
+  }
+
   const verifiedMaskBoxes = detections
-    .filter((d) => d.redacted && d.verifiedMask && d.hasReliableBoundingBox)
+    .filter((d) => d.redacted && d.verifiedMask && d.hasReliableBoundingBox && isValidBoundingBox(d.bbox))
     .map((d) => d.bbox);
 
   if (verifiedMaskBoxes.length === 0) {
@@ -540,19 +729,23 @@ function summarizeVisualChannel(
   fpMatched: boolean,
   reasonCodeOverride?: string
 ): ChannelVerificationSummary {
+  const safeCategories = res.categoriesDetected.filter(isAllowedCategory);
+  const safeStatus: VerificationStatus = ALLOWED_VERIFICATION_STATUSES.has(res.verificationStatus)
+    ? res.verificationStatus
+    : 'FAILED';
   return {
-    status: res.verificationStatus,
-    verified: res.verified,
+    status: safeStatus,
+    verified: res.verified === true,
     policyFingerprintMatched: fpMatched,
     observationIdMatched: obsMatched,
     policyVersionMatched: verMatched,
-    durationMs: res.durationMs,
+    durationMs: Number.isFinite(res.durationMs) && res.durationMs >= 0 ? res.durationMs : 0,
     detectionCount: res.detections.length,
     confirmedCount: res.confirmedDetections.length,
     uncertainCount: res.uncertainDetections.length,
-    redactedCount: res.redactedCount,
-    categoriesDetected: [...res.categoriesDetected],
-    safeNote: getGatewayVisualSafeNote(res.verificationStatus, reasonCodeOverride),
+    redactedCount: Number.isFinite(res.redactedCount) && res.redactedCount >= 0 ? res.redactedCount : 0,
+    categoriesDetected: safeCategories,
+    safeNote: getGatewayVisualSafeNote(safeStatus, reasonCodeOverride),
   };
 }
 
@@ -562,20 +755,27 @@ function summarizeAccessibilityChannel(
   verMatched: boolean,
   fpMatched: boolean
 ): ChannelVerificationSummary {
+  const safeCategories = res.categoriesDetected.filter(isAllowedCategory);
+  const safeStatus: VerificationStatus = ALLOWED_VERIFICATION_STATUSES.has(res.verificationStatus)
+    ? res.verificationStatus
+    : 'FAILED';
+  const safeReasonCode = isAllowedA11yFailureCode(res.failureReasonCode)
+    ? res.failureReasonCode
+    : undefined;
   return {
-    status: res.verificationStatus,
-    verified: res.verified,
+    status: safeStatus,
+    verified: res.verified === true,
     policyFingerprintMatched: fpMatched,
     observationIdMatched: obsMatched,
     policyVersionMatched: verMatched,
-    durationMs: res.durationMs,
+    durationMs: Number.isFinite(res.durationMs) && res.durationMs >= 0 ? res.durationMs : 0,
     detectionCount: res.detections.length,
     confirmedCount: res.confirmedDetections.length,
     uncertainCount: res.uncertainDetections.length,
-    redactedCount: res.redactedCount,
-    categoriesDetected: [...res.categoriesDetected],
-    safeNote: getGatewayAccessibilitySafeNote(res.verificationStatus, res.failureReasonCode),
-    failureReasonCode: res.failureReasonCode,
+    redactedCount: Number.isFinite(res.redactedCount) && res.redactedCount >= 0 ? res.redactedCount : 0,
+    categoriesDetected: safeCategories,
+    safeNote: getGatewayAccessibilitySafeNote(safeStatus, safeReasonCode),
+    ...(safeReasonCode ? { failureReasonCode: safeReasonCode } : {}),
   };
 }
 
@@ -621,6 +821,7 @@ function finalizeUnifiedResult(params: {
     'observationId',
     FALLBACK_OBSERVATION_ID
   );
+  const safeCapturedAt = sanitizeCapturedAtForOutput(params.capturedAt);
   const safePolicyVersion = sanitizeIdentifierForOutput(
     params.policyVersion,
     'policyVersion',
@@ -630,6 +831,7 @@ function finalizeUnifiedResult(params: {
   const metaAudit = verifyGatewayMetadataIsPrivacySafe({
     sessionId: safeSessionId,
     observationId: safeObservationId,
+    capturedAt: safeCapturedAt,
     policyVersion: safePolicyVersion,
     combinedDetectionMetadata: params.combinedDetectionMetadata,
     visualNote: params.visualVerification?.safeNote,
@@ -643,7 +845,7 @@ function finalizeUnifiedResult(params: {
     return {
       sessionId: safeSessionId,
       observationId: safeObservationId,
-      capturedAt: params.capturedAt,
+      capturedAt: safeCapturedAt,
       policyVersion: safePolicyVersion,
       policyFingerprint: params.policyFingerprint,
       policyFingerprintVerified: false,
@@ -693,7 +895,7 @@ function finalizeUnifiedResult(params: {
   return {
     sessionId: safeSessionId,
     observationId: safeObservationId,
-    capturedAt: params.capturedAt,
+    capturedAt: safeCapturedAt,
     policyVersion: safePolicyVersion,
     policyFingerprint: params.policyFingerprint,
     policyFingerprintVerified: canPublish ? params.policyFingerprintVerified : false,
@@ -1066,7 +1268,7 @@ export async function processUnifiedObservation(
     'observationId',
     FALLBACK_OBSERVATION_ID
   );
-  const safeCapturedAt = typeof input?.capturedAt === 'string' ? input.capturedAt : '';
+  const safeCapturedAt = sanitizeCapturedAtForOutput(input?.capturedAt);
   const safePolicyVersion = sanitizeIdentifierForOutput(
     input?.policyVersion,
     'policyVersion',
@@ -1226,6 +1428,54 @@ export async function processUnifiedObservation(
     const visualEnv = visualSettled.value;
     const a11yEnv = a11ySettled.value;
 
+    // Audit raw channel notes BEFORE envelope validation rejects unknown fields,
+    // ensuring any sensitive string embedded in a note triggers METADATA_LEAK_DETECTED.
+    const preRawNotes = [
+      typeof visualEnv?.result?.verificationNote === 'string' ? visualEnv.result.verificationNote : undefined,
+      typeof visualEnv?.result?.errorMessage === 'string' ? visualEnv.result.errorMessage : undefined,
+      typeof a11yEnv?.result?.verificationNote === 'string' ? a11yEnv.result.verificationNote : undefined,
+    ];
+
+    const visEnvValid = validateVisualAdapterEnvelope(visualEnv);
+    if (!visEnvValid.ok) {
+      return buildBlocked({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        policyVersion: safePolicyVersion,
+        policyFingerprint: policySnapshot.fingerprint,
+        generationId,
+        status: 'FAILED',
+        startMs,
+        rawChannelNotesToAudit: preRawNotes,
+        error: {
+          code: 'UNEXPECTED_GATEWAY_ERROR',
+          channel: 'visual',
+          message: 'Visual adapter returned malformed or unrecognized metadata; observation blocked.',
+        },
+      });
+    }
+
+    const a11yEnvValid = validateAccessibilityAdapterEnvelope(a11yEnv);
+    if (!a11yEnvValid.ok) {
+      return buildBlocked({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        policyVersion: safePolicyVersion,
+        policyFingerprint: policySnapshot.fingerprint,
+        generationId,
+        status: 'FAILED',
+        startMs,
+        rawChannelNotesToAudit: preRawNotes,
+        error: {
+          code: 'UNEXPECTED_GATEWAY_ERROR',
+          channel: 'accessibility',
+          message: 'Accessibility adapter returned malformed or unrecognized metadata; observation blocked.',
+        },
+      });
+    }
+
     const visObsMatch = visualEnv.observationId === safeObservationId;
     const a11yObsMatch = a11yEnv.observationId === safeObservationId;
     const visVerMatch = visualEnv.policyVersion === safePolicyVersion;
@@ -1260,11 +1510,7 @@ export async function processUnifiedObservation(
     );
 
     // Audit raw channel notes on EVERY path (even though raw notes are never forwarded!)
-    const rawChannelNotesToAudit = [
-      visualEnv.result.verificationNote,
-      visualEnv.result.errorMessage,
-      a11yEnv.result.verificationNote,
-    ];
+    const rawChannelNotesToAudit = preRawNotes;
 
     // Correlation & canonical policy fingerprint integrity checks
     if (!visObsMatch || !a11yObsMatch) {
@@ -1403,7 +1649,9 @@ export async function processUnifiedObservation(
         a11yRes.verificationStatus === 'REVIEW_REQUIRED'
           ? a11yRes.verificationStatus
           : 'FAILED';
-      const code = a11yRes.failureReasonCode ?? 'ACCESSIBILITY_NOT_VERIFIED';
+      const code = isAllowedA11yFailureCode(a11yRes.failureReasonCode)
+        ? a11yRes.failureReasonCode
+        : 'ACCESSIBILITY_NOT_VERIFIED';
       return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
@@ -1554,6 +1802,7 @@ export async function processUnifiedObservation(
     const preCommitAudit = verifyGatewayMetadataIsPrivacySafe({
       sessionId: safeSessionId,
       observationId: safeObservationId,
+      capturedAt: safeCapturedAt,
       policyVersion: safePolicyVersion,
       combinedDetectionMetadata,
       visualNote: visualVerification.safeNote,
