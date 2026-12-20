@@ -19,6 +19,7 @@ import {
   loadSyntheticCanvasToMemory,
   processUnifiedObservation,
   SessionGenerationRegistry,
+  validateSafeIdentifier,
   type GatewayProgressUpdate,
   type PrivacyPolicyConfig,
   type SourceImagePayload,
@@ -148,19 +149,32 @@ export const UnifiedGatewayWorkspace: React.FC = () => {
       return;
     }
 
+    const activeObsId = observationId.trim() || makeObservationId();
+    const obsCheck = validateSafeIdentifier(activeObsId, 'observationId');
+    if (!obsCheck.ok) {
+      setInputError(obsCheck.message);
+      return;
+    }
+
+    const activePolicyVersion = policyVersion.trim() || 'policy-v0.3-local';
+    const verCheck = validateSafeIdentifier(activePolicyVersion, 'policyVersion');
+    if (!verCheck.ok) {
+      setInputError(verCheck.message);
+      return;
+    }
+
+    if (!observationId.trim()) setObservationId(obsCheck.value);
+
     const controller = new AbortController();
     abortRef.current = controller;
     setIsProcessing(true);
 
-    const activeObsId = observationId.trim() || makeObservationId();
-    if (!observationId.trim()) setObservationId(activeObsId);
-
     const output = await processUnifiedObservation(
       {
         sessionId: DEFAULT_SESSION_ID,
-        observationId: activeObsId,
+        observationId: obsCheck.value,
         capturedAt: new Date().toISOString(),
-        policyVersion: policyVersion.trim() || 'policy-v0.3-local',
+        policyVersion: verCheck.value,
         policy,
         screenshot: sourceImage,
         accessibilityTree: parsedTree,
@@ -181,9 +195,11 @@ export const UnifiedGatewayWorkspace: React.FC = () => {
     abortRef.current = null;
     setIsProcessing(false);
 
+    const isStale = output.safeErrorMetadata?.code === 'STALE_GENERATION';
     if (
-      registryRef.current.isCurrent(DEFAULT_SESSION_ID, output.generationId) ||
-      !output.verified
+      !isStale &&
+      (registryRef.current.isCurrent(DEFAULT_SESSION_ID, output.generationId) ||
+        !output.verified)
     ) {
       setResult(output);
     }
@@ -222,10 +238,15 @@ export const UnifiedGatewayWorkspace: React.FC = () => {
     const blob = new Blob([JSON.stringify(exportBundle, null, 2)], {
       type: 'application/json',
     });
+    const opaqueSuffix =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID().slice(0, 8)
+        : Math.random().toString(36).slice(2, 10);
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${result.observationId}-sanitized-observation.json`;
+    // Never derive download filename from caller-provided observationId
+    link.download = `sanitized-observation-${opaqueSuffix}.json`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

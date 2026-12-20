@@ -1,9 +1,36 @@
+import { detectSensitiveTextSpans } from '../detectors';
 import type { PrivacyPolicyConfig } from '../types';
 import type {
   CanonicalPolicySnapshot,
   GatewayFailureReasonCode,
   UnifiedObservationInput,
 } from './types';
+
+export const SAFE_IDENTIFIER_MAX_LENGTH = 128;
+/**
+ * Documented safe identifier format:
+ * - Starts with ASCII alphanumeric
+ * - Contains only ASCII letters, digits, '.', '_', ':', '-'
+ * - Length 1..128, no consecutive '..' sequences
+ * - Rejects emails ('@'), query/URL delimiters, whitespace, control chars,
+ *   known credential prefixes/keywords, long non-UUID hex/opaque blobs,
+ *   and sensitive text patterns detected by v0.1 detectors.
+ */
+export const SAFE_IDENTIFIER_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_8601_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+const CREDENTIAL_PREFIX_REGEX =
+  /(^|[-_.:])(sk|pk|rk|ghp|gho|ghu|ghs|ghr|glpat|xox[baprs]|pat|jwt)[-_]/i;
+const CLOUD_KEY_REGEX = /(akia|asia)[0-9a-z]{12,}|aiza[0-9a-z_-]{16,}/i;
+const SENSITIVE_KEYWORD_REGEX =
+  /(^|[-_.:])(password|passwd|pwd|secret|apikey|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|bearer|credential|private[-_]?key|token|otp|cvv|ssn)($|[-_.:0-9])/i;
+const LONG_OPAQUE_RUN_REGEX = /[A-Za-z0-9]{28,}/;
+
+export const FALLBACK_SESSION_ID = 'invalid-session';
+export const FALLBACK_OBSERVATION_ID = 'invalid-observation';
+export const FALLBACK_POLICY_VERSION = 'invalid-policy-version';
 
 const POLICY_KEYS: ReadonlyArray<keyof PrivacyPolicyConfig> = [
   'protectApiKeys',
@@ -14,8 +41,76 @@ const POLICY_KEYS: ReadonlyArray<keyof PrivacyPolicyConfig> = [
   'redactUncertain',
 ];
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+export function isStrictPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function validateSafeIdentifier(
+  value: unknown,
+  fieldName: 'sessionId' | 'observationId' | 'policyVersion'
+): { ok: true; value: string } | { ok: false; code: GatewayFailureReasonCode; message: string } {
+  if (typeof value !== 'string') {
+    return {
+      ok: false,
+      code: 'INVALID_OBSERVATION_METADATA',
+      message: `Observation requires a valid safe ${fieldName} identifier.`,
+    };
+  }
+
+  if (value.length === 0 || value.length > SAFE_IDENTIFIER_MAX_LENGTH) {
+    return {
+      ok: false,
+      code: 'INVALID_OBSERVATION_METADATA',
+      message: `Observation ${fieldName} does not meet length requirements (1-${SAFE_IDENTIFIER_MAX_LENGTH} characters).`,
+    };
+  }
+
+  if (!SAFE_IDENTIFIER_REGEX.test(value) || value.includes('..')) {
+    return {
+      ok: false,
+      code: 'INVALID_OBSERVATION_METADATA',
+      message: `Observation ${fieldName} contains unsupported characters or invalid format.`,
+    };
+  }
+
+  const isUuid = UUID_REGEX.test(value);
+  if (!isUuid) {
+    if (
+      CREDENTIAL_PREFIX_REGEX.test(value) ||
+      CLOUD_KEY_REGEX.test(value) ||
+      SENSITIVE_KEYWORD_REGEX.test(value) ||
+      LONG_OPAQUE_RUN_REGEX.test(value)
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_OBSERVATION_METADATA',
+        message: `Observation ${fieldName} was rejected because it resembles sensitive or credential data.`,
+      };
+    }
+    const sensitiveSpans = detectSensitiveTextSpans(value, { contextHint: '' });
+    if (sensitiveSpans.length > 0) {
+      return {
+        ok: false,
+        code: 'INVALID_OBSERVATION_METADATA',
+        message: `Observation ${fieldName} was rejected because it resembles sensitive or credential data.`,
+      };
+    }
+  }
+
+  return { ok: true, value };
+}
+
+export function sanitizeIdentifierForOutput(
+  value: unknown,
+  fieldName: 'sessionId' | 'observationId' | 'policyVersion',
+  fallback: string
+): string {
+  const check = validateSafeIdentifier(value, fieldName);
+  return check.ok ? check.value : fallback;
 }
 
 // Minimal pure-TypeScript SHA-256 (UTF-8) so policy fingerprinting is deterministic,
@@ -112,10 +207,87 @@ function sha256Hex(input: string): string {
     .join('');
 }
 
+export function buildCanonicalPolicyJson(policy: PrivacyPolicyConfig): string {
+  return JSON.stringify({
+    protectApiKeys: policy.protectApiKeys,
+    protectEmails: policy.protectEmails,
+    protectFinancial: policy.protectFinancial,
+    protectIpAddresses: policy.protectIpAddresses,
+    protectPhones: policy.protectPhones,
+    redactUncertain: policy.redactUncertain,
+  });
+}
+
+export function computeCanonicalPolicyFingerprint(
+  rawPolicy: unknown
+): { ok: true; fingerprint: string; canonicalJson: string; policy: Readonly<PrivacyPolicyConfig> } | { ok: false; message: string } {
+  const check = createCanonicalPolicySnapshot(rawPolicy);
+  if (!check.ok) {
+    return { ok: false, message: check.message };
+  }
+  return {
+    ok: true,
+    fingerprint: check.snapshot.fingerprint,
+    canonicalJson: check.snapshot.canonicalJson,
+    policy: check.snapshot.policy,
+  };
+}
+
+/**
+ * Independently recomputes the canonical JSON and SHA-256 fingerprint from the
+ * policy object itself so adapters never trust caller-supplied fingerprint strings.
+ */
+export function verifyCanonicalPolicySnapshot(
+  snapshot: unknown
+): { ok: true; fingerprint: string; policy: Readonly<PrivacyPolicyConfig> } | { ok: false; message: string } {
+  if (!isStrictPlainObject(snapshot)) {
+    return { ok: false, message: 'Policy snapshot must be a plain object.' };
+  }
+  if (
+    !Object.prototype.hasOwnProperty.call(snapshot, 'policy') ||
+    !Object.prototype.hasOwnProperty.call(snapshot, 'canonicalJson') ||
+    !Object.prototype.hasOwnProperty.call(snapshot, 'fingerprint')
+  ) {
+    return { ok: false, message: 'Policy snapshot is missing required own properties.' };
+  }
+
+  const policyDesc = Object.getOwnPropertyDescriptor(snapshot, 'policy');
+  const jsonDesc = Object.getOwnPropertyDescriptor(snapshot, 'canonicalJson');
+  const fpDesc = Object.getOwnPropertyDescriptor(snapshot, 'fingerprint');
+  if (
+    !policyDesc ||
+    policyDesc.get ||
+    policyDesc.set ||
+    !jsonDesc ||
+    jsonDesc.get ||
+    jsonDesc.set ||
+    !fpDesc ||
+    fpDesc.get ||
+    fpDesc.set
+  ) {
+    return { ok: false, message: 'Policy snapshot cannot use accessor properties.' };
+  }
+
+  const recomputed = computeCanonicalPolicyFingerprint(policyDesc.value);
+  if (!recomputed.ok) {
+    return { ok: false, message: recomputed.message };
+  }
+
+  if (jsonDesc.value !== recomputed.canonicalJson || fpDesc.value !== recomputed.fingerprint) {
+    return { ok: false, message: 'Policy snapshot fingerprint verification failed.' };
+  }
+
+  return {
+    ok: true,
+    fingerprint: recomputed.fingerprint,
+    policy: recomputed.policy,
+  };
+}
+
 export function createCanonicalPolicySnapshot(
   rawPolicy: unknown
 ): { ok: true; snapshot: CanonicalPolicySnapshot } | { ok: false; code: GatewayFailureReasonCode; message: string } {
-  if (!isPlainObject(rawPolicy)) {
+  if (!isStrictPlainObject(rawPolicy)) {
     return {
       ok: false,
       code: 'INVALID_POLICY_SNAPSHOT',
@@ -123,21 +295,18 @@ export function createCanonicalPolicySnapshot(
     };
   }
 
-  const normalized: Record<string, boolean> = {};
-  for (const key of POLICY_KEYS) {
-    const val = rawPolicy[key];
-    if (typeof val !== 'boolean') {
-      return {
-        ok: false,
-        code: 'INVALID_POLICY_SNAPSHOT',
-        message: `Privacy policy field "${key}" must be a boolean.`,
-      };
-    }
-    normalized[key] = val;
+  // Reject unexpected symbol keys
+  if (Object.getOwnPropertySymbols(rawPolicy).length > 0) {
+    return {
+      ok: false,
+      code: 'INVALID_POLICY_SNAPSHOT',
+      message: 'Privacy policy snapshot contains unsupported symbol keys.',
+    };
   }
 
-  // Reject unexpected extra policy fields so caller cannot smuggle unverified toggles
-  for (const key of Object.keys(rawPolicy)) {
+  // Reject unexpected own properties (enumerable or non-enumerable) and accessors
+  const ownNames = Object.getOwnPropertyNames(rawPolicy);
+  for (const key of ownNames) {
     if (!POLICY_KEYS.includes(key as keyof PrivacyPolicyConfig)) {
       return {
         ok: false,
@@ -145,16 +314,43 @@ export function createCanonicalPolicySnapshot(
         message: 'Privacy policy snapshot contains an unexpected field.',
       };
     }
+    const desc = Object.getOwnPropertyDescriptor(rawPolicy, key);
+    if (!desc || desc.get !== undefined || desc.set !== undefined || !('value' in desc)) {
+      return {
+        ok: false,
+        code: 'INVALID_POLICY_SNAPSHOT',
+        message: 'Privacy policy snapshot must contain plain boolean data properties.',
+      };
+    }
   }
 
-  const canonicalJson = JSON.stringify({
-    protectApiKeys: normalized.protectApiKeys,
-    protectEmails: normalized.protectEmails,
-    protectFinancial: normalized.protectFinancial,
-    protectIpAddresses: normalized.protectIpAddresses,
-    protectPhones: normalized.protectPhones,
-    redactUncertain: normalized.redactUncertain,
-  });
+  // Require all expected keys as own plain boolean data properties (no inherited props)
+  const normalized: Record<string, boolean> = {};
+  for (const key of POLICY_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(rawPolicy, key)) {
+      return {
+        ok: false,
+        code: 'INVALID_POLICY_SNAPSHOT',
+        message: `Privacy policy field "${key}" must be an own boolean property.`,
+      };
+    }
+    const desc = Object.getOwnPropertyDescriptor(rawPolicy, key);
+    if (!desc || desc.get !== undefined || desc.set !== undefined || !('value' in desc)) {
+      return {
+        ok: false,
+        code: 'INVALID_POLICY_SNAPSHOT',
+        message: `Privacy policy field "${key}" must be a plain boolean data property.`,
+      };
+    }
+    if (typeof desc.value !== 'boolean') {
+      return {
+        ok: false,
+        code: 'INVALID_POLICY_SNAPSHOT',
+        message: `Privacy policy field "${key}" must be a boolean.`,
+      };
+    }
+    normalized[key] = desc.value;
+  }
 
   const policy = Object.freeze({
     protectEmails: normalized.protectEmails,
@@ -165,6 +361,7 @@ export function createCanonicalPolicySnapshot(
     redactUncertain: normalized.redactUncertain,
   });
 
+  const canonicalJson = buildCanonicalPolicyJson(policy);
   const snapshot: CanonicalPolicySnapshot = Object.freeze({
     policy,
     canonicalJson,
@@ -177,9 +374,9 @@ export function createCanonicalPolicySnapshot(
 export function validateObservationInput(
   input: UnifiedObservationInput
 ):
-  | { ok: true; policySnapshot: CanonicalPolicySnapshot }
+  | { ok: true; policySnapshot: CanonicalPolicySnapshot; sessionId: string; observationId: string; policyVersion: string }
   | { ok: false; code: GatewayFailureReasonCode; message: string } {
-  if (!isPlainObject(input)) {
+  if (!isStrictPlainObject(input)) {
     return {
       ok: false,
       code: 'INVALID_OBSERVATION_METADATA',
@@ -187,23 +384,17 @@ export function validateObservationInput(
     };
   }
 
-  if (typeof input.sessionId !== 'string' || !input.sessionId.trim()) {
-    return {
-      ok: false,
-      code: 'INVALID_OBSERVATION_METADATA',
-      message: 'Observation requires a non-empty sessionId.',
-    };
-  }
+  const sessionCheck = validateSafeIdentifier(input.sessionId, 'sessionId');
+  if (!sessionCheck.ok) return sessionCheck;
 
-  if (typeof input.observationId !== 'string' || !input.observationId.trim()) {
-    return {
-      ok: false,
-      code: 'INVALID_OBSERVATION_METADATA',
-      message: 'Observation requires a non-empty observationId.',
-    };
-  }
+  const obsCheck = validateSafeIdentifier(input.observationId, 'observationId');
+  if (!obsCheck.ok) return obsCheck;
 
-  if (typeof input.capturedAt !== 'string' || Number.isNaN(Date.parse(input.capturedAt))) {
+  if (
+    typeof input.capturedAt !== 'string' ||
+    !ISO_8601_REGEX.test(input.capturedAt) ||
+    Number.isNaN(Date.parse(input.capturedAt))
+  ) {
     return {
       ok: false,
       code: 'INVALID_OBSERVATION_METADATA',
@@ -211,13 +402,8 @@ export function validateObservationInput(
     };
   }
 
-  if (typeof input.policyVersion !== 'string' || !input.policyVersion.trim()) {
-    return {
-      ok: false,
-      code: 'INVALID_OBSERVATION_METADATA',
-      message: 'Observation requires a non-empty policyVersion label.',
-    };
-  }
+  const policyVerCheck = validateSafeIdentifier(input.policyVersion, 'policyVersion');
+  if (!policyVerCheck.ok) return policyVerCheck;
 
   if (
     input.timeoutMs !== undefined &&
@@ -262,5 +448,11 @@ export function validateObservationInput(
     };
   }
 
-  return { ok: true, policySnapshot: policyCheck.snapshot };
+  return {
+    ok: true,
+    policySnapshot: policyCheck.snapshot,
+    sessionId: sessionCheck.value,
+    observationId: obsCheck.value,
+    policyVersion: policyVerCheck.value,
+  };
 }

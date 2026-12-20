@@ -29,6 +29,8 @@ export type GatewayFailureReasonCode =
   | 'VISUAL_UNMASKED_CONFIRMED'
   | 'VISUAL_RESIDUAL_TEXT_DETECTED'
   | 'VISUAL_RESIDUAL_OCR_FAILED'
+  | 'VISUAL_RESIDUAL_OCR_LOW_CONFIDENCE'
+  | 'VISUAL_RESIDUAL_OCR_INSUFFICIENT_COVERAGE'
   | 'ACCESSIBILITY_NOT_VERIFIED'
   | 'METADATA_LEAK_DETECTED'
   | 'UNEXPECTED_GATEWAY_ERROR';
@@ -84,6 +86,14 @@ export interface ResidualOcrVerificationSummary {
   residualCategories: SensitiveCategory[];
   /** Non-sensitive summary note (never contains raw OCR text). */
   note: string;
+  /** Whether a local OCR health/calibration check ran (required when residual word count is zero). */
+  healthCheckPerformed?: boolean;
+  /** Result of the local OCR health/calibration check when run. */
+  healthCheckPassed?: boolean;
+  /** Whether all original OCR word regions were covered by verified opaque masks. */
+  allOriginalTextMasked?: boolean;
+  /** Residual OCR mean confidence when words were detected. */
+  meanConfidence?: number;
 }
 
 export interface ChannelVerificationSummary {
@@ -163,11 +173,20 @@ export interface UnifiedObservationResult {
   safeErrorMetadata: SafeErrorMetadata | null;
 }
 
+export interface OriginalOcrCoverageStats {
+  totalWords: number;
+  meanConfidence: number;
+  /** Word bounding boxes only (zero OCR text strings retained). */
+  wordBoxes: ReadonlyArray<{ x0: number; y0: number; x1: number; y1: number }>;
+}
+
 export interface VisualAdapterResponse {
   observationId: string;
   policyVersion: string;
   policyFingerprint: string;
   result: EngineProcessingResult;
+  /** Optional non-text original OCR coverage stats for residual zero-word verification. */
+  originalOcrStats?: OriginalOcrCoverageStats;
 }
 
 export interface AccessibilityAdapterResponse {
@@ -190,6 +209,7 @@ export interface VisualEngineAdapter {
       policyVersion: string;
       overrides?: Record<string, boolean>;
       onProgress?: (update: OcrProgressUpdate) => void;
+      signal?: AbortSignal;
     }
   ): Promise<VisualAdapterResponse>;
 
@@ -199,8 +219,24 @@ export interface VisualEngineAdapter {
    */
   runResidualOcr(
     sanitizedImage: SanitizedImageOutput,
-    onProgress?: (update: OcrProgressUpdate) => void
+    onProgress?: (update: OcrProgressUpdate) => void,
+    signal?: AbortSignal
   ): Promise<OcrExtractionResult>;
+
+  /**
+   * Optional local OCR health/calibration probe using synthetic known text.
+   * Used when residual OCR unexpectedly returns zero words to distinguish a
+   * fully redacted image from a silent worker failure.
+   */
+  runOcrHealthCheck?(
+    signal?: AbortSignal
+  ): Promise<{ healthy: boolean; detectedWords: number }>;
+
+  /**
+   * Optional worker lifecycle hook invoked when a visual OCR operation times out
+   * or is cancelled so the hung worker can be terminated and recreated safely.
+   */
+  resetWorker?(): Promise<void> | void;
 }
 
 /**

@@ -6,6 +6,12 @@ import {
   inspectUrlSensitiveSpans,
   looksLikeUrl,
 } from '../accessibility/urlDetector';
+import {
+  FALLBACK_OBSERVATION_ID,
+  FALLBACK_POLICY_VERSION,
+  FALLBACK_SESSION_ID,
+  validateSafeIdentifier,
+} from './observationValidator';
 import type {
   CategoryAggregate,
   CombinedDetectionMetadata,
@@ -183,17 +189,66 @@ export function buildCombinedDetectionMetadata(
 }
 
 /**
- * Final zero-leak check across serialized gateway metadata and safe error records.
+ * Final zero-leak check across serialized gateway metadata, identifiers,
+ * channel notes, and safe error records.
  * Returns { ok: true } only when zero sensitive text or URL patterns appear.
  */
 export function verifyGatewayMetadataIsPrivacySafe(payload: {
+  sessionId?: string;
+  observationId?: string;
+  policyVersion?: string;
   combinedDetectionMetadata: CombinedDetectionMetadata;
   visualNote?: string;
   accessibilityNote?: string;
   residualOcrNote?: string;
   safeErrorMetadata: SafeErrorMetadata | null;
+  rawChannelNotes?: ReadonlyArray<string | undefined>;
 }): { ok: true } | { ok: false; reason: string } {
-  const serialized = JSON.stringify(payload);
+  const safePlaceholders = new Set([
+    FALLBACK_SESSION_ID,
+    FALLBACK_OBSERVATION_ID,
+    FALLBACK_POLICY_VERSION,
+  ]);
+
+  if (payload.sessionId !== undefined && !safePlaceholders.has(payload.sessionId)) {
+    const check = validateSafeIdentifier(payload.sessionId, 'sessionId');
+    if (!check.ok) {
+      return {
+        ok: false,
+        reason: 'Gateway metadata verification rejected an unsafe sessionId identifier.',
+      };
+    }
+  }
+  if (payload.observationId !== undefined && !safePlaceholders.has(payload.observationId)) {
+    const check = validateSafeIdentifier(payload.observationId, 'observationId');
+    if (!check.ok) {
+      return {
+        ok: false,
+        reason: 'Gateway metadata verification rejected an unsafe observationId identifier.',
+      };
+    }
+  }
+  if (payload.policyVersion !== undefined && !safePlaceholders.has(payload.policyVersion)) {
+    const check = validateSafeIdentifier(payload.policyVersion, 'policyVersion');
+    if (!check.ok) {
+      return {
+        ok: false,
+        reason: 'Gateway metadata verification rejected an unsafe policyVersion identifier.',
+      };
+    }
+  }
+
+  const serialized = JSON.stringify({
+    sessionId: payload.sessionId,
+    observationId: payload.observationId,
+    policyVersion: payload.policyVersion,
+    combinedDetectionMetadata: payload.combinedDetectionMetadata,
+    visualNote: payload.visualNote,
+    accessibilityNote: payload.accessibilityNote,
+    residualOcrNote: payload.residualOcrNote,
+    safeErrorMetadata: payload.safeErrorMetadata,
+    rawChannelNotes: payload.rawChannelNotes,
+  });
 
   const urlCheck = inspectUrlSensitiveSpans(serialized, looksLikeUrl(serialized));
   if (urlCheck.findings.length > 0) {

@@ -14,13 +14,20 @@ import type {
 } from './types';
 
 let sharedWorkerPromise: Promise<Worker> | null = null;
+let currentWorkerInstance: Worker | null = null;
+let workerEpoch = 0;
 let activeProgressCallback: ((update: OcrProgressUpdate) => void) | null = null;
+let activeProgressEpoch = -1;
 
-async function getLocalOcrWorker(): Promise<Worker> {
+async function getLocalOcrWorker(expectedEpoch: number): Promise<Worker> {
+  if (expectedEpoch !== workerEpoch) {
+    throw new Error('PROCESSING_CANCELLED: OCR worker was reset before initialization completed.');
+  }
   if (!sharedWorkerPromise) {
-    sharedWorkerPromise = createWorker('eng', 1, {
+    const createEpoch = workerEpoch;
+    const promise = createWorker('eng', 1, {
       logger: (msg) => {
-        if (!activeProgressCallback) return;
+        if (!activeProgressCallback || activeProgressEpoch !== createEpoch) return;
         const pct = Math.round((msg.progress ?? 0) * 100);
         const statusText = msg.status || 'Processing';
         if (statusText.includes('recognizing')) {
@@ -37,19 +44,64 @@ async function getLocalOcrWorker(): Promise<Worker> {
           });
         }
       },
-    }).catch((err) => {
-      sharedWorkerPromise = null;
-      throw err;
-    });
+    })
+      .then((worker) => {
+        if (createEpoch !== workerEpoch) {
+          // Worker finished initializing after a reset/termination; immediately dispose it.
+          void worker.terminate().catch(() => undefined);
+          throw new Error('PROCESSING_CANCELLED: OCR worker was terminated during initialization.');
+        }
+        currentWorkerInstance = worker;
+        return worker;
+      })
+      .catch((err) => {
+        if (createEpoch === workerEpoch) {
+          sharedWorkerPromise = null;
+          currentWorkerInstance = null;
+        }
+        throw err;
+      });
+    sharedWorkerPromise = promise;
   }
-  return sharedWorkerPromise;
+  const worker = await sharedWorkerPromise;
+  if (expectedEpoch !== workerEpoch) {
+    throw new Error('PROCESSING_CANCELLED: OCR worker was reset while waiting for initialization.');
+  }
+  return worker;
+}
+
+export function getOcrWorkerEpoch(): number {
+  return workerEpoch;
+}
+
+export async function terminateOcrWorkerIfEpoch(expectedEpoch: number): Promise<void> {
+  if (expectedEpoch !== workerEpoch) return;
+  await terminateOcrWorker();
 }
 
 export async function terminateOcrWorker(): Promise<void> {
-  if (sharedWorkerPromise) {
-    const worker = await sharedWorkerPromise;
-    await worker.terminate();
-    sharedWorkerPromise = null;
+  workerEpoch += 1;
+  const workerToTerminate = currentWorkerInstance;
+  const pendingPromise = sharedWorkerPromise;
+  currentWorkerInstance = null;
+  sharedWorkerPromise = null;
+  activeProgressCallback = null;
+  activeProgressEpoch = -1;
+
+  if (workerToTerminate) {
+    try {
+      await workerToTerminate.terminate();
+    } catch {
+      // Ignore termination errors from already-stopped/hung workers
+    }
+    return;
+  }
+
+  if (pendingPromise) {
+    // Do not deadlock if creation is hung; attach cleanup if it resolves later.
+    pendingPromise
+      .then((w) => w.terminate().catch(() => undefined))
+      .catch(() => undefined);
   }
 }
 
@@ -171,10 +223,25 @@ function extractOcrLines(page: Page): {
 
 export async function runLocalOcr(
   sourceCanvas: HTMLCanvasElement,
-  onProgress?: (update: OcrProgressUpdate) => void
+  onProgress?: (update: OcrProgressUpdate) => void,
+  options?: { signal?: AbortSignal }
 ): Promise<OcrExtractionResult> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new Error('PROCESSING_CANCELLED: OCR cancelled before start.');
+  }
+
   const startMs = performance.now();
-  activeProgressCallback = onProgress ?? null;
+  const runEpoch = workerEpoch;
+  activeProgressCallback = onProgress
+    ? (update) => {
+        if (runEpoch !== workerEpoch || signal?.aborted) return;
+        onProgress(update);
+      }
+    : null;
+  activeProgressEpoch = runEpoch;
+
+  let onAbort: (() => void) | null = null;
 
   try {
     onProgress?.({
@@ -183,7 +250,10 @@ export async function runLocalOcr(
       progress: 5,
     });
 
-    const worker = await getLocalOcrWorker();
+    const worker = await getLocalOcrWorker(runEpoch);
+    if (signal?.aborted || runEpoch !== workerEpoch) {
+      throw new Error('PROCESSING_CANCELLED: OCR cancelled before recognition.');
+    }
 
     onProgress?.({
       status: 'scanning_ocr',
@@ -191,7 +261,40 @@ export async function runLocalOcr(
       progress: 15,
     });
 
-    const result = await worker.recognize(sourceCanvas, undefined, { blocks: true });
+    const recognizePromise = worker.recognize(sourceCanvas, undefined, { blocks: true });
+    const result = signal
+      ? await new Promise<Awaited<typeof recognizePromise>>((resolve, reject) => {
+          let settled = false;
+          onAbort = () => {
+            if (settled) return;
+            settled = true;
+            void terminateOcrWorkerIfEpoch(runEpoch);
+            reject(new Error('PROCESSING_CANCELLED: OCR worker terminated due to cancellation.'));
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+          recognizePromise.then(
+            (val) => {
+              if (settled) return;
+              settled = true;
+              resolve(val);
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              reject(err);
+            }
+          );
+        })
+      : await recognizePromise;
+
+    if (signal?.aborted || runEpoch !== workerEpoch) {
+      throw new Error('PROCESSING_CANCELLED: OCR worker was terminated before completion.');
+    }
+
     const extracted = extractOcrLines(result.data);
 
     return {
@@ -201,7 +304,13 @@ export async function runLocalOcr(
       ocrDurationMs: Math.round(performance.now() - startMs),
     };
   } finally {
-    activeProgressCallback = null;
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    if (activeProgressEpoch === runEpoch) {
+      activeProgressCallback = null;
+      activeProgressEpoch = -1;
+    }
   }
 }
 
@@ -280,13 +389,18 @@ export async function evaluateAndRedactImage(
 export async function processScreenshotLocally(
   sourcePayload: SourceImagePayload,
   policy: PrivacyPolicyConfig,
-  onProgress?: (update: OcrProgressUpdate) => void
+  onProgress?: (update: OcrProgressUpdate) => void,
+  signal?: AbortSignal
 ): Promise<{
   ocrResult: OcrExtractionResult;
   candidates: RawDetectionCandidate[];
   result: EngineProcessingResult;
 }> {
-  const ocrResult = await runLocalOcr(sourcePayload.sourceCanvas, onProgress);
+  const ocrResult = await runLocalOcr(sourcePayload.sourceCanvas, onProgress, { signal });
+
+  if (signal?.aborted) {
+    throw new Error('PROCESSING_CANCELLED: Processing cancelled after OCR.');
+  }
 
   onProgress?.({
     status: 'detecting_redacting',
@@ -309,11 +423,13 @@ export async function processScreenshotLocally(
           ? 'Manual review required — export blocked'
           : 'Redaction verification failed';
 
-  onProgress?.({
-    status: result.status,
-    stageLabel,
-    progress: 100,
-  });
+  if (!signal?.aborted) {
+    onProgress?.({
+      status: result.status,
+      stageLabel,
+      progress: 100,
+    });
+  }
 
   return { ocrResult, candidates, result };
 }

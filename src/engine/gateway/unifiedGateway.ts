@@ -1,10 +1,13 @@
 import { detectSensitiveRegions } from '../detectors';
 import { ProcessingGenerationTracker } from '../sessionGuard';
 import type {
+  BoundingBox,
+  DetectionRecord,
   EngineProcessingResult,
   OcrExtractionResult,
   SensitiveCategory,
   SourceImagePayload,
+  VerificationStatus,
 } from '../types';
 import { sanitizeRawAccessibilityTree } from '../accessibility/accessibilityEngine';
 import type { AccessibilityProcessingResult } from '../accessibility/types';
@@ -13,7 +16,14 @@ import {
   createEmptyCombinedMetadata,
   verifyGatewayMetadataIsPrivacySafe,
 } from './consistencyChecker';
-import { validateObservationInput } from './observationValidator';
+import {
+  FALLBACK_OBSERVATION_ID,
+  FALLBACK_POLICY_VERSION,
+  FALLBACK_SESSION_ID,
+  sanitizeIdentifierForOutput,
+  validateObservationInput,
+  verifyCanonicalPolicySnapshot,
+} from './observationValidator';
 import type {
   AccessibilityAdapterResponse,
   AccessibilityEngineAdapter,
@@ -21,6 +31,7 @@ import type {
   ChannelVerificationSummary,
   GatewayFailureReasonCode,
   GatewayProgressUpdate,
+  OriginalOcrCoverageStats,
   ResidualOcrVerificationSummary,
   SafeErrorMetadata,
   SanitizedImageOutput,
@@ -31,11 +42,110 @@ import type {
 } from './types';
 
 export const DEFAULT_GATEWAY_TIMEOUT_MS = 45_000;
+export const MIN_RESIDUAL_OCR_CONFIDENCE = 45;
+
+const WITHHELD_NOTE = '[Withheld due to metadata privacy verification failure]';
+
+/**
+ * Fixed gateway-authored notes keyed strictly by enumerated status values.
+ * Raw channel `verificationNote` strings are NEVER forwarded directly in outputs.
+ */
+function getGatewayVisualSafeNote(status: VerificationStatus, reasonCode?: string): string {
+  if (reasonCode === 'VISUAL_UNMASKED_CONFIRMED') {
+    return 'Visual channel blocked: a confirmed sensitive region remained unmasked.';
+  }
+  switch (status) {
+    case 'VERIFIED':
+      return 'Visual channel verified: opaque masks confirmed on detected regions.';
+    case 'INSUFFICIENT_COVERAGE':
+      return 'Visual channel blocked: insufficient OCR coverage to verify redaction.';
+    case 'REVIEW_REQUIRED':
+      return 'Visual channel blocked: manual review required before export.';
+    case 'FAILED':
+      return 'Visual channel blocked: verification did not complete cleanly.';
+  }
+}
+
+function getGatewayAccessibilitySafeNote(status: VerificationStatus, reasonCode?: string): string {
+  if (status === 'VERIFIED') {
+    return 'Accessibility channel verified: sensitive fields sanitized under allowlist.';
+  }
+  if (reasonCode === 'UNCLASSIFIED_FIELD') {
+    return 'Accessibility channel blocked: unclassified field requires review.';
+  }
+  if (status === 'INSUFFICIENT_COVERAGE') {
+    return 'Accessibility channel blocked: insufficient tree coverage for verification.';
+  }
+  if (status === 'REVIEW_REQUIRED') {
+    return 'Accessibility channel blocked: manual review required before export.';
+  }
+  return 'Accessibility channel blocked: verification did not complete cleanly.';
+}
+
+/**
+ * Fixed gateway-authored error messages keyed by enumerated reason codes.
+ * Raw thrown errors or engine strings are never echoed to callers.
+ */
+function getGatewayFailureMessage(
+  code: GatewayFailureReasonCode | string,
+  channel: SafeErrorMetadata['channel'],
+  fallback?: string
+): string {
+  switch (code) {
+    case 'INVALID_OBSERVATION_METADATA':
+      return fallback ?? 'Observation metadata validation failed; export is blocked.';
+    case 'INVALID_POLICY_SNAPSHOT':
+      return fallback ?? 'Privacy policy snapshot validation failed; export is blocked.';
+    case 'MISSING_VISUAL_INPUT':
+      return 'Screenshot image is required for unified observation verification.';
+    case 'MISSING_ACCESSIBILITY_INPUT':
+      return 'Accessibility tree is required for unified observation verification.';
+    case 'OBSERVATION_ID_MISMATCH':
+      return 'One or more engine results did not match the active observationId.';
+    case 'POLICY_VERSION_MISMATCH':
+      return 'Engine results reported mismatched policy versions; export is blocked.';
+    case 'POLICY_FINGERPRINT_MISMATCH':
+      return 'Canonical policy fingerprint verification failed; export is blocked.';
+    case 'STALE_GENERATION':
+      return 'Observation was superseded or invalidated before completion.';
+    case 'PROCESSING_CANCELLED':
+      return fallback ?? 'Observation processing was cancelled and session generation invalidated; export is blocked.';
+    case 'PROCESSING_TIMEOUT':
+      return fallback ?? 'Observation processing timed out and session generation was invalidated; export is blocked.';
+    case 'VISUAL_NOT_VERIFIED':
+      return 'Visual Privacy Engine did not verify the screenshot; entire observation is blocked.';
+    case 'VISUAL_UNMASKED_CONFIRMED':
+      return 'Confirmed visual detection remained unmasked (manual override blocked in gateway mode).';
+    case 'VISUAL_RESIDUAL_TEXT_DETECTED':
+      return fallback ?? 'Post-redaction OCR detected residual sensitive content; export is blocked.';
+    case 'VISUAL_RESIDUAL_OCR_FAILED':
+      return 'Post-redaction OCR verification failed; export is blocked.';
+    case 'VISUAL_RESIDUAL_OCR_LOW_CONFIDENCE':
+      return 'Post-redaction OCR confidence was too low to verify safe redaction; manual review required.';
+    case 'VISUAL_RESIDUAL_OCR_INSUFFICIENT_COVERAGE':
+      return fallback ?? 'Post-redaction OCR returned insufficient coverage to confirm redaction; export is blocked.';
+    case 'ACCESSIBILITY_NOT_VERIFIED':
+      return 'Accessibility Privacy Engine did not verify the tree; entire observation is blocked.';
+    case 'METADATA_LEAK_DETECTED':
+      return 'Gateway metadata privacy verification failed; channel metadata withheld and export blocked.';
+    default:
+      if (channel === 'visual') {
+        return 'Visual Privacy Engine failed unexpectedly; entire observation is blocked.';
+      }
+      if (channel === 'accessibility') {
+        return 'Accessibility Privacy Engine failed unexpectedly; entire observation is blocked.';
+      }
+      if (channel === 'residual_ocr') {
+        return 'Post-redaction OCR verification failed unexpectedly; export is blocked.';
+      }
+      return 'Unexpected Unified Observation Gateway error; export is blocked.';
+  }
+}
 
 /**
  * Per-session generation registry wrapping `ProcessingGenerationTracker` (Refinement 3).
- * Starting a new observation in session A invalidates older observations only in session A;
- * independent session B processes concurrently without interference.
+ * Starting a new observation or invalidating a timed-out generation affects ONLY
+ * that session; independent sessions run concurrently without interference.
  */
 export class SessionGenerationRegistry {
   private readonly trackers = new Map<string, ProcessingGenerationTracker>();
@@ -55,6 +165,17 @@ export class SessionGenerationRegistry {
 
   invalidateSession(sessionId: string): number {
     return this.getOrCreate(sessionId).invalidate();
+  }
+
+  /**
+   * Invalidates the session ONLY if `generationId` is still the active generation.
+   * Prevents a timed-out older call from accidentally invalidating a newer observation.
+   */
+  invalidateSessionIfCurrent(sessionId: string, generationId: number): boolean {
+    const tracker = this.trackers.get(sessionId);
+    if (!tracker || !tracker.isCurrent(generationId)) return false;
+    tracker.invalidate();
+    return true;
   }
 
   isCurrent(sessionId: string, generationId: number): boolean {
@@ -78,17 +199,85 @@ export class SessionGenerationRegistry {
   }
 }
 
-// FIFO queue serializing local Tesseract.js worker calls across concurrent sessions
-// so shared progress state in v0.1 privacyEngine.ts is never clobbered.
+// FIFO queue serializing local Tesseract.js worker calls across concurrent sessions.
+// Unlike a naive promise chain, a slot is explicitly released on timeout/abort once
+// worker termination is triggered so a hung worker can NEVER permanently block the queue.
 let ocrQueueTail: Promise<void> = Promise.resolve();
 
-function enqueueOcrWork<T>(work: () => Promise<T>): Promise<T> {
-  const next = ocrQueueTail.then(work, work);
-  ocrQueueTail = next.then(
-    () => undefined,
-    () => undefined
-  );
-  return next;
+export async function enqueueOcrWorkWithControl<T>(
+  work: (slotSignal: AbortSignal) => Promise<T>,
+  options: {
+    signal?: AbortSignal;
+    onResetWorker?: () => Promise<void> | void;
+  } = {}
+): Promise<T> {
+  const prevTail = ocrQueueTail;
+  let releaseSlot!: () => void;
+  let slotReleased = false;
+  const slotDone = new Promise<void>((resolve) => {
+    releaseSlot = () => {
+      if (slotReleased) return;
+      slotReleased = true;
+      resolve();
+    };
+  });
+  ocrQueueTail = slotDone;
+
+  // Wait for previous slot OR immediate cancellation of this queued caller
+  await new Promise<void>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      releaseSlot();
+      reject(new Error('PROCESSING_CANCELLED: Queued OCR work cancelled before start.'));
+      return;
+    }
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      releaseSlot();
+      reject(new Error('PROCESSING_CANCELLED: Queued OCR work cancelled before start.'));
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    prevTail.then(
+      () => {
+        if (settled) return;
+        settled = true;
+        options.signal?.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        options.signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }
+    );
+  });
+
+  if (options.signal?.aborted) {
+    releaseSlot();
+    throw new Error('PROCESSING_CANCELLED: OCR work cancelled before start.');
+  }
+
+  const slotController = new AbortController();
+  const forwardAbort = () => {
+    slotController.abort();
+    if (options.onResetWorker) {
+      Promise.resolve(options.onResetWorker())
+        .catch(() => undefined)
+        .finally(() => releaseSlot());
+    } else {
+      releaseSlot();
+    }
+  };
+  options.signal?.addEventListener('abort', forwardAbort, { once: true });
+
+  try {
+    return await work(slotController.signal);
+  } finally {
+    options.signal?.removeEventListener('abort', forwardAbort);
+    releaseSlot();
+  }
 }
 
 async function decodeDataUrlToCanvas(dataUrl: string): Promise<HTMLCanvasElement> {
@@ -110,9 +299,27 @@ async function decodeDataUrlToCanvas(dataUrl: string): Promise<HTMLCanvasElement
   return canvas;
 }
 
+function buildHealthCheckCanvas(): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = 360;
+  canvas.height = 80;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not acquire 2D canvas context for OCR health calibration.');
+  }
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#000000';
+  ctx.font = 'bold 28px Arial, sans-serif';
+  ctx.fillText('HEALTH CHECK 2026', 24, 50);
+  return canvas;
+}
+
 /**
  * Default browser VisualEngineAdapter wrapping v0.1 engine functions without modifying them.
- * Dynamically imports `../privacyEngine` so Node unit tests stay free of DOM/Tesseract deps.
+ * - Independently recomputes and verifies the canonical policy fingerprint before running OCR.
+ * - Propagates AbortSignal and triggers controlled worker reset on cancellation/timeout.
+ * - Drops all raw OCR text strings before returning to the gateway (boxes & counts only).
  */
 export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
   return {
@@ -121,55 +328,121 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
       policySnapshot: CanonicalPolicySnapshot,
       context
     ): Promise<VisualAdapterResponse> {
-      const { evaluateAndRedactImage, processScreenshotLocally } = await import('../privacyEngine');
+      const verifiedSnap = verifyCanonicalPolicySnapshot(policySnapshot);
+      if (!verifiedSnap.ok) {
+        throw new Error('POLICY_FINGERPRINT_MISMATCH: Visual adapter rejected invalid policy snapshot.');
+      }
 
-      return enqueueOcrWork(async () => {
-        const out = await processScreenshotLocally(
-          screenshot,
-          policySnapshot.policy,
-          context.onProgress
-        );
+      const { processScreenshotLocally, evaluateAndRedactImage, terminateOcrWorker } = await import(
+        '../privacyEngine'
+      );
 
-        let finalResult = out.result;
-        // Apply overrides only through v0.1's evaluator; gateway independently blocks
-        // any confirmed detection left unmasked.
-        if (context.overrides && Object.keys(context.overrides).length > 0) {
-          const overridden = await evaluateAndRedactImage(
+      return enqueueOcrWorkWithControl(
+        async (slotSignal) => {
+          const out = await processScreenshotLocally(
             screenshot,
-            out.ocrResult,
-            policySnapshot.policy,
-            context.overrides,
-            out.candidates
+            verifiedSnap.policy,
+            context.onProgress,
+            slotSignal
           );
-          finalResult = overridden.result;
-        }
 
-        // Explicitly drop raw ocrResult before returning to the gateway
-        return {
-          observationId: context.observationId,
-          policyVersion: context.policyVersion,
-          policyFingerprint: policySnapshot.fingerprint,
-          result: finalResult,
-        };
-      });
+          let finalResult = out.result;
+          if (context.overrides && Object.keys(context.overrides).length > 0) {
+            const overridden = await evaluateAndRedactImage(
+              screenshot,
+              out.ocrResult,
+              verifiedSnap.policy,
+              context.overrides,
+              out.candidates
+            );
+            finalResult = overridden.result;
+          }
+
+          // Extract numeric boxes only — never forward raw OCR word/line text to gateway.
+          const wordBoxes: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+          for (const line of out.ocrResult.lines) {
+            for (const w of line.words) {
+              wordBoxes.push({
+                x0: w.bbox.x0,
+                y0: w.bbox.y0,
+                x1: w.bbox.x1,
+                y1: w.bbox.y1,
+              });
+            }
+          }
+
+          return {
+            observationId: context.observationId,
+            policyVersion: context.policyVersion,
+            policyFingerprint: verifiedSnap.fingerprint,
+            result: finalResult,
+            originalOcrStats: {
+              totalWords: out.ocrResult.totalWords,
+              meanConfidence: out.ocrResult.meanConfidence,
+              wordBoxes,
+            },
+          };
+        },
+        {
+          signal: context.signal,
+          onResetWorker: () => terminateOcrWorker(),
+        }
+      );
     },
 
     async runResidualOcr(
       sanitizedImage: SanitizedImageOutput,
-      onProgress
+      onProgress,
+      signal
     ): Promise<OcrExtractionResult> {
-      const { runLocalOcr } = await import('../privacyEngine');
+      const { runLocalOcr, terminateOcrWorker } = await import('../privacyEngine');
 
-      return enqueueOcrWork(async () => {
-        const canvas = await decodeDataUrlToCanvas(sanitizedImage.dataUrl);
-        return runLocalOcr(canvas, onProgress);
-      });
+      return enqueueOcrWorkWithControl(
+        async (slotSignal) => {
+          const canvas = await decodeDataUrlToCanvas(sanitizedImage.dataUrl);
+          return runLocalOcr(canvas, onProgress, { signal: slotSignal });
+        },
+        {
+          signal,
+          onResetWorker: () => terminateOcrWorker(),
+        }
+      );
+    },
+
+    async runOcrHealthCheck(signal): Promise<{ healthy: boolean; detectedWords: number }> {
+      const { runLocalOcr, terminateOcrWorker } = await import('../privacyEngine');
+
+      return enqueueOcrWorkWithControl(
+        async (slotSignal) => {
+          const canvas = buildHealthCheckCanvas();
+          const healthOcr = await runLocalOcr(canvas, undefined, { signal: slotSignal });
+          const detectedText = healthOcr.lines.map((l) => l.text).join(' ').toUpperCase();
+          const hasExpectedTokens =
+            detectedText.includes('HEALTH') ||
+            detectedText.includes('CHECK') ||
+            detectedText.includes('2026');
+          return {
+            healthy: healthOcr.totalWords > 0 && hasExpectedTokens,
+            detectedWords: healthOcr.totalWords,
+          };
+        },
+        {
+          signal,
+          onResetWorker: () => terminateOcrWorker(),
+        }
+      );
+    },
+
+    async resetWorker(): Promise<void> {
+      const { terminateOcrWorker } = await import('../privacyEngine');
+      await terminateOcrWorker();
     },
   };
 }
 
 /**
  * Default AccessibilityEngineAdapter wrapping v0.2 `sanitizeRawAccessibilityTree`.
+ * Independently recomputes and verifies the canonical policy fingerprint before sanitizing.
  */
 export function createDefaultAccessibilityEngineAdapter(): AccessibilityEngineAdapter {
   return {
@@ -178,15 +451,20 @@ export function createDefaultAccessibilityEngineAdapter(): AccessibilityEngineAd
       policySnapshot: CanonicalPolicySnapshot,
       context
     ): AccessibilityAdapterResponse {
+      const verifiedSnap = verifyCanonicalPolicySnapshot(policySnapshot);
+      if (!verifiedSnap.ok) {
+        throw new Error('POLICY_FINGERPRINT_MISMATCH: Accessibility adapter rejected invalid policy snapshot.');
+      }
+
       const result = sanitizeRawAccessibilityTree(
         rawTree,
-        policySnapshot.policy,
+        verifiedSnap.policy,
         context.options
       );
       return {
         observationId: context.observationId,
         policyVersion: context.policyVersion,
-        policyFingerprint: policySnapshot.fingerprint,
+        policyFingerprint: verifiedSnap.fingerprint,
         result,
       };
     },
@@ -200,7 +478,9 @@ function nowMs(): number {
   return Date.now();
 }
 
-function createNotRunResidualSummary(note = 'Residual OCR check was not run.'): ResidualOcrVerificationSummary {
+function createNotRunResidualSummary(
+  note = 'Residual OCR verification was not run.'
+): ResidualOcrVerificationSummary {
   return {
     checked: false,
     passed: false,
@@ -212,11 +492,53 @@ function createNotRunResidualSummary(note = 'Residual OCR check was not run.'): 
   };
 }
 
+function boxCoverageRatio(inner: BoundingBox, outer: BoundingBox, paddingPx = 4): number {
+  const ox0 = outer.x0 - paddingPx;
+  const oy0 = outer.y0 - paddingPx;
+  const ox1 = outer.x1 + paddingPx;
+  const oy1 = outer.y1 + paddingPx;
+
+  const ix0 = Math.max(inner.x0, ox0);
+  const iy0 = Math.max(inner.y0, oy0);
+  const ix1 = Math.min(inner.x1, ox1);
+  const iy1 = Math.min(inner.y1, oy1);
+
+  if (ix1 <= ix0 || iy1 <= iy0) return 0;
+  const innerArea = Math.max(1, (inner.x1 - inner.x0) * (inner.y1 - inner.y0));
+  const interArea = (ix1 - ix0) * (iy1 - iy0);
+  return interArea / innerArea;
+}
+
+function areAllOriginalWordBoxesCoveredByMasks(
+  originalOcrStats: OriginalOcrCoverageStats | undefined,
+  detections: ReadonlyArray<DetectionRecord>
+): { known: boolean; allCovered: boolean } {
+  if (!originalOcrStats || originalOcrStats.wordBoxes.length === 0) {
+    return { known: false, allCovered: false };
+  }
+  const verifiedMaskBoxes = detections
+    .filter((d) => d.redacted && d.verifiedMask && d.hasReliableBoundingBox)
+    .map((d) => d.bbox);
+
+  if (verifiedMaskBoxes.length === 0) {
+    return { known: true, allCovered: false };
+  }
+
+  for (const wb of originalOcrStats.wordBoxes) {
+    const covered = verifiedMaskBoxes.some((mb) => boxCoverageRatio(wb, mb, 6) >= 0.85);
+    if (!covered) {
+      return { known: true, allCovered: false };
+    }
+  }
+  return { known: true, allCovered: true };
+}
+
 function summarizeVisualChannel(
   res: EngineProcessingResult,
   obsMatched: boolean,
   verMatched: boolean,
-  fpMatched: boolean
+  fpMatched: boolean,
+  reasonCodeOverride?: string
 ): ChannelVerificationSummary {
   return {
     status: res.verificationStatus,
@@ -230,7 +552,7 @@ function summarizeVisualChannel(
     uncertainCount: res.uncertainDetections.length,
     redactedCount: res.redactedCount,
     categoriesDetected: [...res.categoriesDetected],
-    safeNote: res.verificationNote,
+    safeNote: getGatewayVisualSafeNote(res.verificationStatus, reasonCodeOverride),
   };
 }
 
@@ -252,18 +574,151 @@ function summarizeAccessibilityChannel(
     uncertainCount: res.uncertainDetections.length,
     redactedCount: res.redactedCount,
     categoriesDetected: [...res.categoriesDetected],
-    safeNote: res.verificationNote,
+    safeNote: getGatewayAccessibilitySafeNote(res.verificationStatus, res.failureReasonCode),
     failureReasonCode: res.failureReasonCode,
   };
 }
 
-function buildBlockedUnifiedResult(params: {
+/**
+ * Single centralized result builder for BOTH successful and unsuccessful gateway results.
+ *
+ * Guarantees:
+ * - Every result passes through `verifyGatewayMetadataIsPrivacySafe()` covering
+ *   identifiers, combined detection metadata, channel safeNotes, residual OCR note,
+ *   safeErrorMetadata, and any inspected raw channel notes.
+ * - Metadata validation failure ALWAYS discards channel metadata and returns a
+ *   generic, fail-closed `METADATA_LEAK_DETECTED` result.
+ * - A failed observation can NEVER be turned into a verified/exportable one.
+ */
+function finalizeUnifiedResult(params: {
   sessionId: string;
   observationId: string;
   capturedAt: string;
   policyVersion: string;
   policyFingerprint: string | null;
   policyFingerprintVerified: boolean;
+  generationId: number;
+  status: VerificationStatus;
+  verified: boolean;
+  exportable: boolean;
+  startMs: number;
+  sanitizedImage: SanitizedImageOutput | null;
+  sanitizedAccessibilityTree: UnifiedObservationResult['sanitizedAccessibilityTree'];
+  combinedDetectionMetadata: UnifiedObservationResult['combinedDetectionMetadata'];
+  visualVerification: ChannelVerificationSummary | null;
+  accessibilityVerification: ChannelVerificationSummary | null;
+  residualOcrVerification: ResidualOcrVerificationSummary;
+  safeErrorMetadata: SafeErrorMetadata | null;
+  rawChannelNotesToAudit?: ReadonlyArray<string | undefined>;
+}): UnifiedObservationResult {
+  const safeSessionId = sanitizeIdentifierForOutput(
+    params.sessionId,
+    'sessionId',
+    FALLBACK_SESSION_ID
+  );
+  const safeObservationId = sanitizeIdentifierForOutput(
+    params.observationId,
+    'observationId',
+    FALLBACK_OBSERVATION_ID
+  );
+  const safePolicyVersion = sanitizeIdentifierForOutput(
+    params.policyVersion,
+    'policyVersion',
+    FALLBACK_POLICY_VERSION
+  );
+
+  const metaAudit = verifyGatewayMetadataIsPrivacySafe({
+    sessionId: safeSessionId,
+    observationId: safeObservationId,
+    policyVersion: safePolicyVersion,
+    combinedDetectionMetadata: params.combinedDetectionMetadata,
+    visualNote: params.visualVerification?.safeNote,
+    accessibilityNote: params.accessibilityVerification?.safeNote,
+    residualOcrNote: params.residualOcrVerification.note,
+    safeErrorMetadata: params.safeErrorMetadata,
+    rawChannelNotes: params.rawChannelNotesToAudit,
+  });
+
+  if (!metaAudit.ok) {
+    return {
+      sessionId: safeSessionId,
+      observationId: safeObservationId,
+      capturedAt: params.capturedAt,
+      policyVersion: safePolicyVersion,
+      policyFingerprint: params.policyFingerprint,
+      policyFingerprintVerified: false,
+      generationId: params.generationId,
+      verificationStatus: 'FAILED',
+      verified: false,
+      exportable: false,
+      sanitizedImage: null,
+      sanitizedAccessibilityTree: null,
+      combinedDetectionMetadata: createEmptyCombinedMetadata(
+        'Metadata withheld after privacy verification detected a residual sensitive pattern.'
+      ),
+      visualVerification: params.visualVerification
+        ? {
+            ...params.visualVerification,
+            safeNote: WITHHELD_NOTE,
+          }
+        : null,
+      accessibilityVerification: params.accessibilityVerification
+        ? {
+            ...params.accessibilityVerification,
+            safeNote: WITHHELD_NOTE,
+          }
+        : null,
+      residualOcrVerification: {
+        ...params.residualOcrVerification,
+        passed: false,
+        note: WITHHELD_NOTE,
+      },
+      processingDurationMs: Math.max(0, Math.round(nowMs() - params.startMs)),
+      safeErrorMetadata: {
+        code: 'METADATA_LEAK_DETECTED',
+        channel: 'consistency',
+        message: getGatewayFailureMessage('METADATA_LEAK_DETECTED', 'consistency'),
+      },
+    };
+  }
+
+  // Enforce atomic invariant: unsuccessful status can NEVER carry exportable outputs.
+  const canPublish =
+    params.status === 'VERIFIED' &&
+    params.verified === true &&
+    params.exportable === true &&
+    params.sanitizedImage !== null &&
+    params.sanitizedAccessibilityTree !== null;
+
+  return {
+    sessionId: safeSessionId,
+    observationId: safeObservationId,
+    capturedAt: params.capturedAt,
+    policyVersion: safePolicyVersion,
+    policyFingerprint: params.policyFingerprint,
+    policyFingerprintVerified: canPublish ? params.policyFingerprintVerified : false,
+    generationId: params.generationId,
+    verificationStatus: params.status,
+    verified: canPublish,
+    exportable: canPublish,
+    sanitizedImage: canPublish ? params.sanitizedImage : null,
+    sanitizedAccessibilityTree: canPublish ? params.sanitizedAccessibilityTree : null,
+    combinedDetectionMetadata: params.combinedDetectionMetadata,
+    visualVerification: params.visualVerification,
+    accessibilityVerification: params.accessibilityVerification,
+    residualOcrVerification: params.residualOcrVerification,
+    processingDurationMs: Math.max(0, Math.round(nowMs() - params.startMs)),
+    safeErrorMetadata: canPublish ? null : params.safeErrorMetadata,
+  };
+}
+
+function buildBlocked(params: {
+  sessionId: string;
+  observationId: string;
+  capturedAt: string;
+  policyVersion: string;
+  policyFingerprint: string | null;
+  policyFingerprintVerified?: boolean;
   generationId: number;
   status: 'INSUFFICIENT_COVERAGE' | 'REVIEW_REQUIRED' | 'FAILED';
   startMs: number;
@@ -272,18 +727,20 @@ function buildBlockedUnifiedResult(params: {
   accessibilityVerification?: ChannelVerificationSummary | null;
   residualOcrVerification?: ResidualOcrVerificationSummary;
   combinedDetectionMetadata?: UnifiedObservationResult['combinedDetectionMetadata'];
+  rawChannelNotesToAudit?: ReadonlyArray<string | undefined>;
 }): UnifiedObservationResult {
-  return {
+  return finalizeUnifiedResult({
     sessionId: params.sessionId,
     observationId: params.observationId,
     capturedAt: params.capturedAt,
     policyVersion: params.policyVersion,
     policyFingerprint: params.policyFingerprint,
-    policyFingerprintVerified: params.policyFingerprintVerified,
+    policyFingerprintVerified: params.policyFingerprintVerified ?? false,
     generationId: params.generationId,
-    verificationStatus: params.status,
+    status: params.status,
     verified: false,
     exportable: false,
+    startMs: params.startMs,
     sanitizedImage: null,
     sanitizedAccessibilityTree: null,
     combinedDetectionMetadata:
@@ -291,89 +748,230 @@ function buildBlockedUnifiedResult(params: {
     visualVerification: params.visualVerification ?? null,
     accessibilityVerification: params.accessibilityVerification ?? null,
     residualOcrVerification:
-      params.residualOcrVerification ?? createNotRunResidualSummary('Blocked before residual OCR check.'),
-    processingDurationMs: Math.max(0, Math.round(nowMs() - params.startMs)),
+      params.residualOcrVerification ??
+      createNotRunResidualSummary('Blocked before residual OCR check.'),
     safeErrorMetadata: params.error,
-  };
+    rawChannelNotesToAudit: params.rawChannelNotesToAudit,
+  });
 }
 
-function evaluateResidualOcr(
-  ocrResult: OcrExtractionResult,
-  width: number,
-  height: number
-): ResidualOcrVerificationSummary {
-  // Zero words remaining after redaction indicates no OCR-readable text survived.
+async function evaluateResidualOcr(params: {
+  ocrResult: OcrExtractionResult;
+  width: number;
+  height: number;
+  visualResult: EngineProcessingResult;
+  originalOcrStats?: OriginalOcrCoverageStats;
+  runHealthCheck?: (signal?: AbortSignal) => Promise<{ healthy: boolean; detectedWords: number }>;
+  signal?: AbortSignal;
+}): Promise<{
+  summary: ResidualOcrVerificationSummary;
+  failureCode?: GatewayFailureReasonCode;
+}> {
+  const { ocrResult, width, height, visualResult, originalOcrStats, runHealthCheck, signal } = params;
+
+  // Case 1: Zero words detected after redaction — NEVER auto-verify!
   if (!ocrResult.lines || ocrResult.lines.length === 0 || ocrResult.totalWords === 0) {
+    const coverage = areAllOriginalWordBoxesCoveredByMasks(originalOcrStats, visualResult.detections);
+    const originalHadWords = (originalOcrStats?.totalWords ?? visualResult.totalWordsScanned ?? 0) > 0;
+
+    if (!originalHadWords) {
+      return {
+        failureCode: 'VISUAL_RESIDUAL_OCR_INSUFFICIENT_COVERAGE',
+        summary: {
+          checked: true,
+          passed: false,
+          status: 'INSUFFICIENT_COVERAGE',
+          wordsDetectedAfterRedaction: 0,
+          residualDetectionCount: 0,
+          residualCategories: [],
+          allOriginalTextMasked: false,
+          healthCheckPerformed: false,
+          note: 'Post-redaction OCR returned zero words and original OCR had no baseline text coverage. Export is blocked.',
+        },
+      };
+    }
+
+    if (!coverage.known || !coverage.allCovered) {
+      return {
+        failureCode: 'VISUAL_RESIDUAL_OCR_INSUFFICIENT_COVERAGE',
+        summary: {
+          checked: true,
+          passed: false,
+          status: 'REVIEW_REQUIRED',
+          wordsDetectedAfterRedaction: 0,
+          residualDetectionCount: 0,
+          residualCategories: [],
+          allOriginalTextMasked: coverage.known ? coverage.allCovered : undefined,
+          healthCheckPerformed: false,
+          note: 'Post-redaction OCR returned zero words even though unmasked original text regions existed. Manual review required.',
+        },
+      };
+    }
+
+    // All original OCR words were covered by verified opaque masks — now run OCR health check!
+    if (!runHealthCheck) {
+      return {
+        failureCode: 'VISUAL_RESIDUAL_OCR_INSUFFICIENT_COVERAGE',
+        summary: {
+          checked: true,
+          passed: false,
+          status: 'INSUFFICIENT_COVERAGE',
+          wordsDetectedAfterRedaction: 0,
+          residualDetectionCount: 0,
+          residualCategories: [],
+          allOriginalTextMasked: true,
+          healthCheckPerformed: false,
+          note: 'Post-redaction OCR returned zero words after full masking, but OCR health calibration check was unavailable. Export is blocked.',
+        },
+      };
+    }
+
+    let healthResult: { healthy: boolean; detectedWords: number };
+    try {
+      healthResult = await runHealthCheck(signal);
+    } catch {
+      return {
+        failureCode: 'VISUAL_RESIDUAL_OCR_FAILED',
+        summary: {
+          checked: true,
+          passed: false,
+          status: 'FAILED',
+          wordsDetectedAfterRedaction: 0,
+          residualDetectionCount: 0,
+          residualCategories: [],
+          allOriginalTextMasked: true,
+          healthCheckPerformed: true,
+          healthCheckPassed: false,
+          note: 'OCR health calibration check failed after zero-word residual pass. Export is blocked.',
+        },
+      };
+    }
+
+    if (!healthResult.healthy || healthResult.detectedWords <= 0) {
+      return {
+        failureCode: 'VISUAL_RESIDUAL_OCR_INSUFFICIENT_COVERAGE',
+        summary: {
+          checked: true,
+          passed: false,
+          status: 'REVIEW_REQUIRED',
+          wordsDetectedAfterRedaction: 0,
+          residualDetectionCount: 0,
+          residualCategories: [],
+          allOriginalTextMasked: true,
+          healthCheckPerformed: true,
+          healthCheckPassed: false,
+          note: 'OCR health calibration check failed to read known synthetic text. Zero residual words cannot be trusted.',
+        },
+      };
+    }
+
     return {
-      checked: true,
-      passed: true,
-      status: 'VERIFIED',
-      wordsDetectedAfterRedaction: 0,
-      residualDetectionCount: 0,
-      residualCategories: [],
-      note: 'Post-redaction OCR detected zero remaining text words. Note: verifies OCR-detectable text only (not QR codes, faces, signatures, or arbitrary visual secrets).',
+      summary: {
+        checked: true,
+        passed: true,
+        status: 'VERIFIED',
+        wordsDetectedAfterRedaction: 0,
+        residualDetectionCount: 0,
+        residualCategories: [],
+        allOriginalTextMasked: true,
+        healthCheckPerformed: true,
+        healthCheckPassed: true,
+        note: 'All original OCR text regions were covered by verified opaque masks, and local OCR health calibration passed. Note: verifies OCR-detectable text only (not QR codes, faces, or signatures).',
+      },
     };
   }
 
+  // Case 2: Words detected — run unconditional residual sensitive region detection first
   const residualCandidates = detectSensitiveRegions(ocrResult.lines, width, height);
-  if (residualCandidates.length === 0) {
+  if (residualCandidates.length > 0) {
+    const categories = Array.from(
+      new Set(residualCandidates.map((c) => c.category))
+    ) as SensitiveCategory[];
+    const hasConfirmed = residualCandidates.some((c) => c.certainty === 'confirmed');
+
     return {
+      failureCode: 'VISUAL_RESIDUAL_TEXT_DETECTED',
+      summary: {
+        checked: true,
+        passed: false,
+        status: hasConfirmed ? 'FAILED' : 'REVIEW_REQUIRED',
+        wordsDetectedAfterRedaction: ocrResult.totalWords,
+        residualDetectionCount: residualCandidates.length,
+        residualCategories: categories,
+        meanConfidence: ocrResult.meanConfidence,
+        note: `Post-redaction OCR detected ${residualCandidates.length} residual sensitive region${residualCandidates.length === 1 ? '' : 's'} (${categories.join(', ')}). Export is blocked. (Raw OCR text withheld.)`,
+      },
+    };
+  }
+
+  // Case 3: Reject very low-confidence residual OCR results so unreadable remnants cannot pass silently
+  if (
+    typeof ocrResult.meanConfidence === 'number' &&
+    ocrResult.meanConfidence < MIN_RESIDUAL_OCR_CONFIDENCE
+  ) {
+    return {
+      failureCode: 'VISUAL_RESIDUAL_OCR_LOW_CONFIDENCE',
+      summary: {
+        checked: true,
+        passed: false,
+        status: 'REVIEW_REQUIRED',
+        wordsDetectedAfterRedaction: ocrResult.totalWords,
+        residualDetectionCount: 0,
+        residualCategories: [],
+        meanConfidence: ocrResult.meanConfidence,
+        note: `Post-redaction OCR mean confidence (${ocrResult.meanConfidence}%) was below threshold (${MIN_RESIDUAL_OCR_CONFIDENCE}%). Manual review required.`,
+      },
+    };
+  }
+
+  // Case 4: Readable non-sensitive text remains with acceptable confidence and zero sensitive hits
+  return {
+    summary: {
       checked: true,
       passed: true,
       status: 'VERIFIED',
       wordsDetectedAfterRedaction: ocrResult.totalWords,
       residualDetectionCount: 0,
       residualCategories: [],
+      meanConfidence: ocrResult.meanConfidence,
       note: `Post-redaction OCR scanned ${ocrResult.totalWords} remaining non-sensitive words with zero residual sensitive detections. Note: verifies OCR-detectable text only (not QR codes, faces, signatures, or arbitrary visual secrets).`,
-    };
-  }
-
-  const categories = Array.from(
-    new Set(residualCandidates.map((c) => c.category))
-  ) as SensitiveCategory[];
-  const hasConfirmed = residualCandidates.some((c) => c.certainty === 'confirmed');
-
-  return {
-    checked: true,
-    passed: false,
-    status: hasConfirmed ? 'FAILED' : 'REVIEW_REQUIRED',
-    wordsDetectedAfterRedaction: ocrResult.totalWords,
-    residualDetectionCount: residualCandidates.length,
-    residualCategories: categories,
-    note: `Post-redaction OCR detected ${residualCandidates.length} residual sensitive region${residualCandidates.length === 1 ? '' : 's'} (${categories.join(', ')}). Export is blocked. (Raw OCR text withheld.)`,
+    },
   };
 }
 
 function raceWithTimeoutAndAbort<T>(
   promise: Promise<T>,
   timeoutMs: number,
-  signal?: AbortSignal
+  externalSignal: AbortSignal | undefined,
+  internalController: AbortController
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const cleanup = () => {
       if (timer !== undefined) clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', onAbort);
+      if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
     };
 
     const onAbort = () => {
       if (settled) return;
       settled = true;
       cleanup();
+      internalController.abort();
       reject(new Error('PROCESSING_CANCELLED: Observation processing was cancelled.'));
     };
 
-    if (signal?.aborted) {
+    if (externalSignal?.aborted) {
       onAbort();
       return;
     }
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    if (externalSignal) externalSignal.addEventListener('abort', onAbort, { once: true });
 
     timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       cleanup();
+      internalController.abort();
       reject(new Error(`PROCESSING_TIMEOUT: Observation exceeded timeout limit (${timeoutMs} ms).`));
     }, timeoutMs);
 
@@ -397,16 +995,41 @@ function raceWithTimeoutAndAbort<T>(
 function classifyControlError(
   err: unknown,
   fallbackChannel: SafeErrorMetadata['channel'],
-  fallbackMessage: string
+  workerResetTriggered: boolean
 ): SafeErrorMetadata {
-  const msg = err instanceof Error ? err.message : fallbackMessage;
+  const msg = err instanceof Error ? err.message : '';
+  if (msg.startsWith('POLICY_FINGERPRINT_MISMATCH:')) {
+    return {
+      code: 'POLICY_FINGERPRINT_MISMATCH',
+      channel: fallbackChannel,
+      message: getGatewayFailureMessage('POLICY_FINGERPRINT_MISMATCH', fallbackChannel),
+    };
+  }
   if (msg.startsWith('PROCESSING_TIMEOUT:')) {
-    return { code: 'PROCESSING_TIMEOUT', channel: 'gateway', message: 'Unified observation processing timed out; export is blocked.' };
+    const suffix = workerResetTriggered
+      ? 'Observation timed out; session generation invalidated and OCR worker reset triggered.'
+      : 'Observation timed out; session generation invalidated. Underlying non-abortable task cannot commit results.';
+    return {
+      code: 'PROCESSING_TIMEOUT',
+      channel: 'gateway',
+      message: getGatewayFailureMessage('PROCESSING_TIMEOUT', 'gateway', suffix),
+    };
   }
   if (msg.startsWith('PROCESSING_CANCELLED:')) {
-    return { code: 'PROCESSING_CANCELLED', channel: 'gateway', message: 'Unified observation processing was cancelled; export is blocked.' };
+    const suffix = workerResetTriggered
+      ? 'Observation cancelled; session generation invalidated and OCR worker reset triggered.'
+      : 'Observation cancelled; session generation invalidated. Underlying non-abortable task cannot commit results.';
+    return {
+      code: 'PROCESSING_CANCELLED',
+      channel: 'gateway',
+      message: getGatewayFailureMessage('PROCESSING_CANCELLED', 'gateway', suffix),
+    };
   }
-  return { code: 'UNEXPECTED_GATEWAY_ERROR', channel: fallbackChannel, message: fallbackMessage };
+  return {
+    code: 'UNEXPECTED_GATEWAY_ERROR',
+    channel: fallbackChannel,
+    message: getGatewayFailureMessage('UNEXPECTED_GATEWAY_ERROR', fallbackChannel),
+  };
 }
 
 export interface UnifiedGatewayDependencies {
@@ -417,11 +1040,7 @@ export interface UnifiedGatewayDependencies {
 }
 
 /**
- * Atomic, fail-closed Unified Observation Gateway (Privacy Firewall v0.3).
- *
- * Coordinates Visual Privacy Engine v0.1 (plus second-pass local OCR residual verification)
- * and Accessibility Privacy Engine v0.2 under one canonical policy snapshot and fingerprint,
- * isolated per-session generation tracking, and strict all-or-nothing publication.
+ * Atomic, fail-closed Unified Observation Gateway (Privacy Firewall v0.3 — R1 Hardened).
  *
  * Note: This prototype does NOT integrate live CUA capture and verifies OCR-detectable
  * text only (not QR codes, faces, signatures, or arbitrary visual secrets).
@@ -437,18 +1056,33 @@ export async function processUnifiedObservation(
     deps.accessibilityAdapter ?? createDefaultAccessibilityEngineAdapter();
   const onProgress = deps.onProgress;
 
-  const safeSessionId =
-    typeof input?.sessionId === 'string' && input.sessionId.trim() ? input.sessionId.trim() : 'invalid-session';
-  const safeObservationId =
-    typeof input?.observationId === 'string' && input.observationId.trim()
-      ? input.observationId.trim()
-      : 'invalid-observation';
-  const safeCapturedAt =
-    typeof input?.capturedAt === 'string' ? input.capturedAt : '';
-  const safePolicyVersion =
-    typeof input?.policyVersion === 'string' ? input.policyVersion : '';
+  const safeSessionId = sanitizeIdentifierForOutput(
+    input?.sessionId,
+    'sessionId',
+    FALLBACK_SESSION_ID
+  );
+  const safeObservationId = sanitizeIdentifierForOutput(
+    input?.observationId,
+    'observationId',
+    FALLBACK_OBSERVATION_ID
+  );
+  const safeCapturedAt = typeof input?.capturedAt === 'string' ? input.capturedAt : '';
+  const safePolicyVersion = sanitizeIdentifierForOutput(
+    input?.policyVersion,
+    'policyVersion',
+    FALLBACK_POLICY_VERSION
+  );
 
   const generationId = registry.startGeneration(safeSessionId);
+  const runController = new AbortController();
+  let workerResetTriggered = false;
+
+  const triggerWorkerReset = () => {
+    if (typeof visualAdapter.resetWorker === 'function') {
+      workerResetTriggered = true;
+      void Promise.resolve(visualAdapter.resetWorker()).catch(() => undefined);
+    }
+  };
 
   try {
     onProgress?.({ stage: 'validating', label: 'Validating observation metadata & policy snapshot' });
@@ -456,17 +1090,20 @@ export async function processUnifiedObservation(
     const validation = validateObservationInput(input);
     if (!validation.ok) {
       onProgress?.({ stage: 'blocked', label: validation.message });
-      return buildBlockedUnifiedResult({
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: null,
-        policyFingerprintVerified: false,
         generationId,
         status: 'FAILED',
         startMs,
-        error: { code: validation.code, channel: 'gateway', message: validation.message },
+        error: {
+          code: validation.code,
+          channel: 'gateway',
+          message: getGatewayFailureMessage(validation.code, 'gateway', validation.message),
+        },
       });
     }
 
@@ -475,50 +1112,75 @@ export async function processUnifiedObservation(
 
     onProgress?.({ stage: 'processing_channels', label: 'Running visual & accessibility privacy engines' });
 
-    // Run both engines in parallel against the exact same immutable policy snapshot.
-    const bothSettled = await raceWithTimeoutAndAbort(
-      Promise.allSettled([
-        visualAdapter.process(input.screenshot!, policySnapshot, {
-          observationId: safeObservationId,
-          policyVersion: safePolicyVersion,
-          overrides: input.visualItemOverrides,
-          onProgress: (u) => {
-            if (!registry.isCurrent(safeSessionId, generationId)) return;
-            onProgress?.({
-              stage: 'processing_channels',
-              label: u.stageLabel,
-              visualProgress: u.progress,
-            });
-          },
-        }),
-        Promise.resolve().then(() =>
-          accessibilityAdapter.process(input.accessibilityTree, policySnapshot, {
+    let bothSettled: [
+      PromiseSettledResult<VisualAdapterResponse>,
+      PromiseSettledResult<AccessibilityAdapterResponse>,
+    ];
+
+    try {
+      bothSettled = await raceWithTimeoutAndAbort(
+        Promise.allSettled([
+          visualAdapter.process(input.screenshot!, policySnapshot, {
             observationId: safeObservationId,
             policyVersion: safePolicyVersion,
-            options: input.accessibilityOptions,
-          })
-        ),
-      ]),
-      timeoutMs,
-      input.signal
-    );
-
-    // Check session freshness immediately after async settlement (Refinement 3 & 5)
-    if (!registry.isCurrent(safeSessionId, generationId)) {
-      return buildBlockedUnifiedResult({
+            overrides: input.visualItemOverrides,
+            signal: runController.signal,
+            onProgress: (u) => {
+              if (!registry.isCurrent(safeSessionId, generationId) || runController.signal.aborted) {
+                return;
+              }
+              onProgress?.({
+                stage: 'processing_channels',
+                label: u.stageLabel,
+                visualProgress: u.progress,
+              });
+            },
+          }),
+          Promise.resolve().then(() =>
+            accessibilityAdapter.process(input.accessibilityTree, policySnapshot, {
+              observationId: safeObservationId,
+              policyVersion: safePolicyVersion,
+              options: input.accessibilityOptions,
+            })
+          ),
+        ]),
+        timeoutMs,
+        input.signal,
+        runController
+      );
+    } catch (err) {
+      registry.invalidateSessionIfCurrent(safeSessionId, generationId);
+      triggerWorkerReset();
+      const errMeta = classifyControlError(err, 'gateway', workerResetTriggered);
+      onProgress?.({ stage: 'blocked', label: errMeta.message });
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: false,
+        generationId,
+        status: 'FAILED',
+        startMs,
+        error: errMeta,
+      });
+    }
+
+    // Check session freshness immediately after async settlement (Refinement 3 & 5)
+    if (!registry.isCurrent(safeSessionId, generationId)) {
+      return buildBlocked({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        policyVersion: safePolicyVersion,
+        policyFingerprint: policySnapshot.fingerprint,
         generationId,
         status: 'REVIEW_REQUIRED',
         startMs,
         error: {
           code: 'STALE_GENERATION',
           channel: 'gateway',
-          message: 'Observation was superseded by a newer observation in the same session.',
+          message: getGatewayFailureMessage('STALE_GENERATION', 'gateway'),
         },
       });
     }
@@ -526,18 +1188,16 @@ export async function processUnifiedObservation(
     const [visualSettled, a11ySettled] = bothSettled;
 
     if (visualSettled.status === 'rejected') {
-      const errMeta = classifyControlError(
-        visualSettled.reason,
-        'visual',
-        'Visual Privacy Engine failed unexpectedly; entire observation is blocked.'
-      );
-      return buildBlockedUnifiedResult({
+      const errMeta = classifyControlError(visualSettled.reason, 'visual', workerResetTriggered);
+      if (errMeta.code === 'PROCESSING_TIMEOUT' || errMeta.code === 'PROCESSING_CANCELLED') {
+        registry.invalidateSessionIfCurrent(safeSessionId, generationId);
+      }
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: false,
         generationId,
         status: 'FAILED',
         startMs,
@@ -546,18 +1206,16 @@ export async function processUnifiedObservation(
     }
 
     if (a11ySettled.status === 'rejected') {
-      const errMeta = classifyControlError(
-        a11ySettled.reason,
-        'accessibility',
-        'Accessibility Privacy Engine failed unexpectedly; entire observation is blocked.'
-      );
-      return buildBlockedUnifiedResult({
+      const errMeta = classifyControlError(a11ySettled.reason, 'accessibility', workerResetTriggered);
+      if (errMeta.code === 'PROCESSING_TIMEOUT' || errMeta.code === 'PROCESSING_CANCELLED') {
+        registry.invalidateSessionIfCurrent(safeSessionId, generationId);
+      }
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: false,
         generationId,
         status: 'FAILED',
         startMs,
@@ -572,15 +1230,23 @@ export async function processUnifiedObservation(
     const a11yObsMatch = a11yEnv.observationId === safeObservationId;
     const visVerMatch = visualEnv.policyVersion === safePolicyVersion;
     const a11yVerMatch = a11yEnv.policyVersion === safePolicyVersion;
-    const visFpMatch = visualEnv.policyFingerprint === policySnapshot.fingerprint;
-    const a11yFpMatch = a11yEnv.policyFingerprint === policySnapshot.fingerprint;
+
+    // Independently verify snapshot fingerprint on gateway side too
+    const gwSnapVerify = verifyCanonicalPolicySnapshot(policySnapshot);
+    const visFpMatch = gwSnapVerify.ok && visualEnv.policyFingerprint === gwSnapVerify.fingerprint;
+    const a11yFpMatch = gwSnapVerify.ok && a11yEnv.policyFingerprint === gwSnapVerify.fingerprint;
     const policyFingerprintVerified = visFpMatch && a11yFpMatch;
+
+    const hasUnmaskedConfirmedVisual = visualEnv.result.detections.some(
+      (d) => d.certainty === 'confirmed' && (!d.redacted || !d.verifiedMask)
+    );
 
     const visualVerification = summarizeVisualChannel(
       visualEnv.result,
       visObsMatch,
       visVerMatch,
-      visFpMatch
+      visFpMatch,
+      hasUnmaskedConfirmedVisual ? 'VISUAL_UNMASKED_CONFIRMED' : undefined
     );
     const accessibilityVerification = summarizeAccessibilityChannel(
       a11yEnv.result,
@@ -593,69 +1259,76 @@ export async function processUnifiedObservation(
       a11yEnv.result
     );
 
-    // Correlation & canonical policy fingerprint integrity checks (Refinement 2)
+    // Audit raw channel notes on EVERY path (even though raw notes are never forwarded!)
+    const rawChannelNotesToAudit = [
+      visualEnv.result.verificationNote,
+      visualEnv.result.errorMessage,
+      a11yEnv.result.verificationNote,
+    ];
+
+    // Correlation & canonical policy fingerprint integrity checks
     if (!visObsMatch || !a11yObsMatch) {
-      return buildBlockedUnifiedResult({
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified,
         generationId,
         status: 'FAILED',
         startMs,
         visualVerification,
         accessibilityVerification,
         combinedDetectionMetadata,
+        rawChannelNotesToAudit,
         error: {
           code: 'OBSERVATION_ID_MISMATCH',
           channel: 'gateway',
-          message: 'One or more engine results did not match the active observationId.',
+          message: getGatewayFailureMessage('OBSERVATION_ID_MISMATCH', 'gateway'),
         },
       });
     }
 
     if (!visVerMatch || !a11yVerMatch) {
-      return buildBlockedUnifiedResult({
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified,
         generationId,
         status: 'FAILED',
         startMs,
         visualVerification,
         accessibilityVerification,
         combinedDetectionMetadata,
+        rawChannelNotesToAudit,
         error: {
           code: 'POLICY_VERSION_MISMATCH',
           channel: 'gateway',
-          message: 'Engine results reported mismatched policy versions; export is blocked.',
+          message: getGatewayFailureMessage('POLICY_VERSION_MISMATCH', 'gateway'),
         },
       });
     }
 
     if (!policyFingerprintVerified) {
-      return buildBlockedUnifiedResult({
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: false,
         generationId,
         status: 'FAILED',
         startMs,
         visualVerification,
         accessibilityVerification,
         combinedDetectionMetadata,
+        rawChannelNotesToAudit,
         error: {
           code: 'POLICY_FINGERPRINT_MISMATCH',
           channel: 'gateway',
-          message: 'Canonical policy fingerprint mismatch between engines; export is blocked.',
+          message: getGatewayFailureMessage('POLICY_FINGERPRINT_MISMATCH', 'gateway'),
         },
       });
     }
@@ -673,49 +1346,46 @@ export async function processUnifiedObservation(
         visRes.verificationStatus === 'REVIEW_REQUIRED'
           ? visRes.verificationStatus
           : 'FAILED';
-      return buildBlockedUnifiedResult({
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: true,
         generationId,
         status: blockedStatus,
         startMs,
         visualVerification,
         accessibilityVerification,
         combinedDetectionMetadata,
+        rawChannelNotesToAudit,
         error: {
           code: 'VISUAL_NOT_VERIFIED',
           channel: 'visual',
-          message: `Visual Privacy Engine blocked observation (${visRes.verificationStatus}).`,
+          message: getGatewayFailureMessage('VISUAL_NOT_VERIFIED', 'visual'),
         },
       });
     }
 
-    // Guard against v0.1 allowing itemOverrides to unmask confirmed detections
-    const hasUnmaskedConfirmedVisual = visRes.detections.some(
-      (d) => d.certainty === 'confirmed' && (!d.redacted || !d.verifiedMask)
-    );
+    // Guard against v0.1 itemOverrides leaving confirmed detections unmasked
     if (hasUnmaskedConfirmedVisual) {
-      return buildBlockedUnifiedResult({
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: true,
         generationId,
         status: 'REVIEW_REQUIRED',
         startMs,
         visualVerification,
         accessibilityVerification,
         combinedDetectionMetadata,
+        rawChannelNotesToAudit,
         error: {
           code: 'VISUAL_UNMASKED_CONFIRMED',
           channel: 'visual',
-          message: 'Confirmed visual detection remained unmasked (manual override blocked in gateway mode).',
+          message: getGatewayFailureMessage('VISUAL_UNMASKED_CONFIRMED', 'visual'),
         },
       });
     }
@@ -733,23 +1403,24 @@ export async function processUnifiedObservation(
         a11yRes.verificationStatus === 'REVIEW_REQUIRED'
           ? a11yRes.verificationStatus
           : 'FAILED';
-      return buildBlockedUnifiedResult({
+      const code = a11yRes.failureReasonCode ?? 'ACCESSIBILITY_NOT_VERIFIED';
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: true,
         generationId,
         status: blockedStatus,
         startMs,
         visualVerification,
         accessibilityVerification,
         combinedDetectionMetadata,
+        rawChannelNotesToAudit,
         error: {
-          code: a11yRes.failureReasonCode ?? 'ACCESSIBILITY_NOT_VERIFIED',
+          code,
           channel: 'accessibility',
-          message: `Accessibility Privacy Engine blocked observation (${a11yRes.verificationStatus}).`,
+          message: getGatewayFailureMessage(code, 'accessibility'),
         },
       });
     }
@@ -762,173 +1433,180 @@ export async function processUnifiedObservation(
       blob: visRes.sanitizedBlob,
     };
 
-    // Refinement 1: Post-redaction second OCR + residual sensitive text detection on sanitized PNG
+    // Post-redaction second OCR + residual sensitive text detection on sanitized PNG
     onProgress?.({ stage: 'residual_ocr_check', label: 'Running post-redaction OCR verification on sanitized PNG' });
 
     let residualOcrOut: OcrExtractionResult;
     try {
       residualOcrOut = await raceWithTimeoutAndAbort(
-        visualAdapter.runResidualOcr(sanitizedImage, (u) => {
-          if (!registry.isCurrent(safeSessionId, generationId)) return;
-          onProgress?.({
-            stage: 'residual_ocr_check',
-            label: 'Verifying sanitized PNG for residual OCR text',
-            visualProgress: u.progress,
-          });
-        }),
+        visualAdapter.runResidualOcr(
+          sanitizedImage,
+          (u) => {
+            if (!registry.isCurrent(safeSessionId, generationId) || runController.signal.aborted) {
+              return;
+            }
+            onProgress?.({
+              stage: 'residual_ocr_check',
+              label: 'Verifying sanitized PNG for residual OCR text',
+              visualProgress: u.progress,
+            });
+          },
+          runController.signal
+        ),
         timeoutMs,
-        input.signal
+        input.signal,
+        runController
       );
     } catch (err) {
-      const classified = classifyControlError(
-        err,
-        'residual_ocr',
-        'Post-redaction OCR verification failed to run; observation is blocked.'
-      );
-      return buildBlockedUnifiedResult({
+      const classified = classifyControlError(err, 'residual_ocr', workerResetTriggered);
+      if (classified.code === 'PROCESSING_TIMEOUT' || classified.code === 'PROCESSING_CANCELLED') {
+        registry.invalidateSessionIfCurrent(safeSessionId, generationId);
+        triggerWorkerReset();
+      }
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: true,
         generationId,
         status: 'FAILED',
         startMs,
         visualVerification,
         accessibilityVerification,
         combinedDetectionMetadata,
+        rawChannelNotesToAudit,
         residualOcrVerification: createNotRunResidualSummary('Second OCR pass failed before completion.'),
         error:
           classified.code === 'UNEXPECTED_GATEWAY_ERROR'
             ? {
                 code: 'VISUAL_RESIDUAL_OCR_FAILED',
                 channel: 'residual_ocr',
-                message: 'Post-redaction OCR verification failed; export is blocked.',
+                message: getGatewayFailureMessage('VISUAL_RESIDUAL_OCR_FAILED', 'residual_ocr'),
               }
             : classified,
       });
     }
 
-    // Re-check freshness after second async OCR pass
     if (!registry.isCurrent(safeSessionId, generationId)) {
-      return buildBlockedUnifiedResult({
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: true,
         generationId,
         status: 'REVIEW_REQUIRED',
         startMs,
         error: {
           code: 'STALE_GENERATION',
           channel: 'gateway',
-          message: 'Observation was superseded during post-redaction OCR verification.',
+          message: getGatewayFailureMessage('STALE_GENERATION', 'gateway'),
         },
       });
     }
 
-    const residualSummary = evaluateResidualOcr(
-      residualOcrOut,
-      sanitizedImage.width,
-      sanitizedImage.height
-    );
+    const residualEval = await evaluateResidualOcr({
+      ocrResult: residualOcrOut,
+      width: sanitizedImage.width,
+      height: sanitizedImage.height,
+      visualResult: visRes,
+      originalOcrStats: visualEnv.originalOcrStats,
+      runHealthCheck: visualAdapter.runOcrHealthCheck
+        ? (sig) => visualAdapter.runOcrHealthCheck!(sig)
+        : undefined,
+      signal: runController.signal,
+    });
 
-    if (!residualSummary.passed) {
+    if (!residualEval.summary.passed) {
       const failStatus =
-        residualSummary.status === 'REVIEW_REQUIRED' ? 'REVIEW_REQUIRED' : 'FAILED';
-      return buildBlockedUnifiedResult({
+        residualEval.summary.status === 'INSUFFICIENT_COVERAGE'
+          ? 'INSUFFICIENT_COVERAGE'
+          : residualEval.summary.status === 'REVIEW_REQUIRED'
+            ? 'REVIEW_REQUIRED'
+            : 'FAILED';
+      const code = residualEval.failureCode ?? 'VISUAL_RESIDUAL_TEXT_DETECTED';
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: true,
         generationId,
         status: failStatus,
         startMs,
         visualVerification,
         accessibilityVerification,
         combinedDetectionMetadata,
-        residualOcrVerification: residualSummary,
+        rawChannelNotesToAudit,
+        residualOcrVerification: residualEval.summary,
         error: {
-          code: 'VISUAL_RESIDUAL_TEXT_DETECTED',
+          code,
           channel: 'residual_ocr',
-          message: residualSummary.note,
+          message: getGatewayFailureMessage(code, 'residual_ocr', residualEval.summary.note),
         },
       });
     }
 
-    // Final zero-leak metadata verification
     onProgress?.({ stage: 'consistency_check', label: 'Running final metadata zero-leak audit' });
 
-    const metaAudit = verifyGatewayMetadataIsPrivacySafe({
+    // Pre-commit privacy check on metadata & raw channel notes BEFORE committing session generation
+    const preCommitAudit = verifyGatewayMetadataIsPrivacySafe({
+      sessionId: safeSessionId,
+      observationId: safeObservationId,
+      policyVersion: safePolicyVersion,
       combinedDetectionMetadata,
       visualNote: visualVerification.safeNote,
       accessibilityNote: accessibilityVerification.safeNote,
-      residualOcrNote: residualSummary.note,
+      residualOcrNote: residualEval.summary.note,
       safeErrorMetadata: null,
+      rawChannelNotes: rawChannelNotesToAudit,
     });
-
-    if (!metaAudit.ok) {
-      return buildBlockedUnifiedResult({
+    if (!preCommitAudit.ok) {
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: true,
         generationId,
         status: 'FAILED',
         startMs,
-        visualVerification: {
-          ...visualVerification,
-          safeNote: '[Withheld due to metadata privacy verification failure]',
-        },
-        accessibilityVerification: {
-          ...accessibilityVerification,
-          safeNote: '[Withheld due to metadata privacy verification failure]',
-        },
-        combinedDetectionMetadata: createEmptyCombinedMetadata(
-          'Metadata withheld after privacy verification detected a residual sensitive pattern.'
-        ),
-        residualOcrVerification: {
-          ...residualSummary,
-          note: '[Withheld due to metadata privacy verification failure]',
-        },
+        visualVerification,
+        accessibilityVerification,
+        combinedDetectionMetadata,
+        residualOcrVerification: residualEval.summary,
+        rawChannelNotesToAudit,
         error: {
           code: 'METADATA_LEAK_DETECTED',
           channel: 'consistency',
-          message: metaAudit.reason,
+          message: getGatewayFailureMessage('METADATA_LEAK_DETECTED', 'consistency'),
         },
       });
     }
 
     // Atomic commit (Refinement 5)
     if (!registry.commitResult(safeSessionId, generationId)) {
-      return buildBlockedUnifiedResult({
+      return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
         capturedAt: safeCapturedAt,
         policyVersion: safePolicyVersion,
         policyFingerprint: policySnapshot.fingerprint,
-        policyFingerprintVerified: true,
         generationId,
         status: 'REVIEW_REQUIRED',
         startMs,
         error: {
           code: 'STALE_GENERATION',
           channel: 'gateway',
-          message: 'Observation was superseded before final commit.',
+          message: getGatewayFailureMessage('STALE_GENERATION', 'gateway'),
         },
       });
     }
 
     onProgress?.({ stage: 'completed', label: 'Unified observation verified' });
 
-    return {
+    return finalizeUnifiedResult({
       sessionId: safeSessionId,
       observationId: safeObservationId,
       capturedAt: safeCapturedAt,
@@ -936,32 +1614,32 @@ export async function processUnifiedObservation(
       policyFingerprint: policySnapshot.fingerprint,
       policyFingerprintVerified: true,
       generationId,
-      verificationStatus: 'VERIFIED',
+      status: 'VERIFIED',
       verified: true,
       exportable: true,
+      startMs,
       sanitizedImage,
       sanitizedAccessibilityTree: a11yRes.sanitizedTree,
       combinedDetectionMetadata,
       visualVerification,
       accessibilityVerification,
-      residualOcrVerification: residualSummary,
-      processingDurationMs: Math.max(0, Math.round(nowMs() - startMs)),
+      residualOcrVerification: residualEval.summary,
       safeErrorMetadata: null,
-    };
+      rawChannelNotesToAudit,
+    });
   } catch (err) {
-    const errorMeta = classifyControlError(
-      err,
-      'gateway',
-      'Unexpected Unified Observation Gateway error; export is blocked.'
-    );
+    const errorMeta = classifyControlError(err, 'gateway', workerResetTriggered);
+    if (errorMeta.code === 'PROCESSING_TIMEOUT' || errorMeta.code === 'PROCESSING_CANCELLED') {
+      registry.invalidateSessionIfCurrent(safeSessionId, generationId);
+      triggerWorkerReset();
+    }
     onProgress?.({ stage: 'blocked', label: errorMeta.message });
-    return buildBlockedUnifiedResult({
+    return buildBlocked({
       sessionId: safeSessionId,
       observationId: safeObservationId,
       capturedAt: safeCapturedAt,
       policyVersion: safePolicyVersion,
       policyFingerprint: null,
-      policyFingerprintVerified: false,
       generationId,
       status: 'FAILED',
       startMs,
