@@ -21,6 +21,7 @@ import {
   SYNTHETIC_SAMPLES,
   type SyntheticSampleMeta,
 } from './engine/syntheticSamples';
+import { AccessibilityWorkspace } from './components/AccessibilityWorkspace';
 import { ComingSoonSection } from './components/ComingSoonSection';
 import { ComparisonViewport } from './components/ComparisonViewport';
 import { PrivacyDashboardPanel } from './components/PrivacyDashboardPanel';
@@ -415,6 +416,10 @@ export default function App() {
                 <Download className="w-3.5 h-3.5" />
                 <span>Export Sanitized PNG</span>
               </button>
+            ) : activeSection === 'accessibility' ? (
+              <span className="text-xs font-mono text-[#8B98A9] whitespace-nowrap">
+                Local JSON Prototype
+              </span>
             ) : (
               <button
                 type="button"
@@ -437,11 +442,11 @@ export default function App() {
               <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
               <p className="leading-relaxed">
                 <span className="font-semibold text-[#E6EDF3]">
-                  Prototype v0.1 — Synthetic Test Screenshots Only:
+                  Prototype v0.2 — Synthetic Test Data Only:
                 </span>{' '}
-                All OCR, detection, and opaque black masking run locally inside your
-                browser without server uploads or external AI calls. This technical
-                prototype does not guarantee complete privacy.
+                All OCR, opaque black masking, and accessibility tree sanitization run
+                locally inside your browser without server uploads or external AI calls.
+                This technical prototype does not guarantee complete privacy.
               </p>
             </div>
             {activeSection === 'engine' && sourceImage && (
@@ -505,6 +510,8 @@ export default function App() {
                 </span>
               </footer>
             </>
+          ) : activeSection === 'accessibility' ? (
+            <AccessibilityWorkspace />
           ) : (
             <ComingSoonSection
               section={activeSection}

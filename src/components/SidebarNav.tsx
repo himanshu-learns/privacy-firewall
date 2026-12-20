@@ -3,6 +3,7 @@ import {
   Activity,
   BookOpen,
   FileSliders,
+  GitFork,
   LayoutDashboard,
   ScanEye,
   ShieldCheck,
@@ -12,6 +13,7 @@ import {
 export type NavSectionId =
   | 'overview'
   | 'engine'
+  | 'accessibility'
   | 'policies'
   | 'logs'
   | 'docs';
@@ -26,6 +28,7 @@ interface NavItem {
 export const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Overview', available: false, icon: LayoutDashboard },
   { id: 'engine', label: 'Visual Privacy Engine', available: true, icon: ScanEye },
+  { id: 'accessibility', label: 'Accessibility Engine', available: true, icon: GitFork },
   { id: 'policies', label: 'Privacy Policies', available: false, icon: FileSliders },
   { id: 'logs', label: 'Activity Logs', available: false, icon: Activity },
   { id: 'docs', label: 'Documentation', available: false, icon: BookOpen },
@@ -105,9 +108,9 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       </div>
 
       <div className="p-4 border-t border-[#1E2936] text-xs text-[#8B98A9] space-y-2">
-        <div className="font-medium text-[#CBD5E1]">Visual Privacy Engine v0.1</div>
+        <div className="font-medium text-[#CBD5E1]">Privacy Firewall v0.2</div>
         <p className="leading-relaxed text-[#64748B]">
-          Browser-local OCR and canvas redaction prototype. Images never leave device memory.
+          Browser-local OCR, canvas masking, and accessibility tree sanitization prototype.
         </p>
       </div>
     </div>

@@ -3,12 +3,12 @@ import { ArrowRight, ShieldAlert } from 'lucide-react';
 import type { NavSectionId } from './SidebarNav';
 
 interface ComingSoonSectionProps {
-  section: Exclude<NavSectionId, 'engine'>;
+  section: Exclude<NavSectionId, 'engine' | 'accessibility'>;
   onNavigateToEngine: () => void;
 }
 
 const SECTION_DETAILS: Record<
-  Exclude<NavSectionId, 'engine'>,
+  Exclude<NavSectionId, 'engine' | 'accessibility'>,
   {
     title: string;
     subtitle: string;

@@ -13,7 +13,7 @@ interface WordCharSpan {
   end: number;
 }
 
-interface InternalCandidate {
+export interface TextDetectionSpan {
   category: SensitiveCategory;
   categoryLabel: string;
   certainty: DetectionCertainty;
@@ -25,6 +25,8 @@ interface InternalCandidate {
   end: number;
   tokenLength: number;
 }
+
+type InternalCandidate = TextDetectionSpan;
 
 export const CATEGORY_LABELS: Record<SensitiveCategory, string> = {
   email: 'Email Address',
@@ -601,7 +603,7 @@ function detectInLine(
         end: acctMatch.index + raw.length,
         tokenLength: raw.length,
       });
-    } else if (raw.length >= 9) {
+      } else if (raw.length >= 9) {
       // Do NOT automatically treat every long number as a confirmed bank account!
       candidates.push({
         category: 'bank_account',
@@ -618,7 +620,259 @@ function detectInLine(
     }
   }
 
+  // 7. PEM Private Key Header / Line Detection (Priority 100)
+  const pemHeaderRegex = /-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----/g;
+  let pemMatch: RegExpExecArray | null;
+  while ((pemMatch = pemHeaderRegex.exec(lineText)) !== null) {
+    candidates.push({
+      category: 'api_key',
+      categoryLabel: CATEGORY_LABELS.api_key,
+      certainty: 'confirmed',
+      ruleName: 'PEM Private Key Header',
+      validationNote: 'Matched PEM private key block header',
+      patternConfidence: 99,
+      priority: 100,
+      start: pemMatch.index,
+      end: pemMatch.index + pemMatch[0].length,
+      tokenLength: pemMatch[0].length,
+    });
+  }
+
+  // 8. US Social Security Number (SSN) (Priority 94)
+  const ssnHyphenRegex = /(?<!\d)(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?!\d)/g;
+  let ssnMatch: RegExpExecArray | null;
+  while ((ssnMatch = ssnHyphenRegex.exec(lineText)) !== null) {
+    candidates.push({
+      category: 'bank_account',
+      categoryLabel: CATEGORY_LABELS.bank_account,
+      certainty: 'confirmed',
+      ruleName: 'US Social Security Number (SSN)',
+      validationNote: 'Matched SSN 3-2-4 structure and area/group bounds',
+      patternConfidence: 94,
+      priority: 94,
+      start: ssnMatch.index,
+      end: ssnMatch.index + ssnMatch[0].length,
+      tokenLength: ssnMatch[0].length,
+    });
+  }
+  const hasSsnContext = /\b(?:ssn|social\s+security(?:\s+number)?)\b/.test(lineLower);
+  if (hasSsnContext) {
+    const ssnCompactRegex = /(?<!\d)\d{9}(?!\d)/g;
+    let ssnCMatch: RegExpExecArray | null;
+    while ((ssnCMatch = ssnCompactRegex.exec(lineText)) !== null) {
+      candidates.push({
+        category: 'bank_account',
+        categoryLabel: CATEGORY_LABELS.bank_account,
+        certainty: 'confirmed',
+        ruleName: 'US Social Security Number (SSN)',
+        validationNote: 'Explicit SSN context with 9-digit identifier',
+        patternConfidence: 92,
+        priority: 93,
+        start: ssnCMatch.index,
+        end: ssnCMatch.index + ssnCMatch[0].length,
+        tokenLength: ssnCMatch[0].length,
+      });
+    }
+  }
+
+  // 9. One-Time Password (OTP) & PIN / Passcode (Priority 91)
+  const hasOtpContext =
+    /\b(?:otp|one[\s-]?time[\s-]?(?:password|passcode|code|pin)|verification\s+code|2fa\s*(?:code)?|mfa\s*(?:code)?|auth\s+code)\b/.test(
+      lineLower
+    );
+  const hasPinContext = /\b(?:pin|passcode)\b/.test(lineLower);
+  if (hasOtpContext || hasPinContext) {
+    const shortCodeRegex = /(?<!\d)\d{4,8}(?!\d)/g;
+    let codeMatch: RegExpExecArray | null;
+    while ((codeMatch = shortCodeRegex.exec(lineText)) !== null) {
+      candidates.push({
+        category: 'api_key',
+        categoryLabel: CATEGORY_LABELS.api_key,
+        certainty: 'confirmed',
+        ruleName: hasOtpContext ? 'One-Time Password (OTP)' : 'PIN / Passcode',
+        validationNote: hasOtpContext
+          ? `Explicit OTP context with ${codeMatch[0].length}-digit code`
+          : `Explicit PIN/passcode context with ${codeMatch[0].length}-digit value`,
+        patternConfidence: hasOtpContext ? 93 : 90,
+        priority: 91,
+        start: codeMatch.index,
+        end: codeMatch.index + codeMatch[0].length,
+        tokenLength: codeMatch[0].length,
+      });
+    }
+  }
+
+  // 10. Card Security Code (CVV / CVC / CSC) (Priority 91)
+  const hasCvvContext = /\b(?:cvv2?|cvc2?|csc|card\s+security\s+code|security\s+code)\b/.test(
+    lineLower
+  );
+  if (hasCvvContext) {
+    const cvvRegex = /(?<!\d)\d{3,4}(?!\d)/g;
+    let cvvMatch: RegExpExecArray | null;
+    while ((cvvMatch = cvvRegex.exec(lineText)) !== null) {
+      candidates.push({
+        category: 'payment_card',
+        categoryLabel: CATEGORY_LABELS.payment_card,
+        certainty: 'confirmed',
+        ruleName: 'Card Security Code (CVV/CSC)',
+        validationNote: `Explicit CVV/CSC context with ${cvvMatch[0].length}-digit security code`,
+        patternConfidence: 93,
+        priority: 91,
+        start: cvvMatch.index,
+        end: cvvMatch.index + cvvMatch[0].length,
+        tokenLength: cvvMatch[0].length,
+      });
+    }
+  }
+
   return candidates;
+}
+
+function deduplicateCandidates(rawCandidates: TextDetectionSpan[]): TextDetectionSpan[] {
+  if (rawCandidates.length === 0) return [];
+
+  // Sort highest priority and confirmed certainty first for clean deduplication
+  const sorted = [...rawCandidates].sort((a, b) => {
+    if (a.certainty !== b.certainty) return a.certainty === 'confirmed' ? -1 : 1;
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    return b.end - b.start - (a.end - a.start);
+  });
+
+  const accepted: TextDetectionSpan[] = [];
+  for (const cand of sorted) {
+    const overlaps = accepted.some(
+      (existing) => spanOverlapRatio(cand.start, cand.end, existing.start, existing.end) > 0.35
+    );
+    if (!overlaps) {
+      accepted.push(cand);
+    }
+  }
+
+  // Re-sort left to right for clean reading order and offset-safe splicing
+  accepted.sort((a, b) => a.start - b.start);
+  return accepted;
+}
+
+export interface DetectTextSpansOptions {
+  /**
+   * Optional associated context label/description (e.g., from explicit
+   * labelledBy/describedBy/controls/owns relationships in an accessibility tree).
+   */
+  contextHint?: string;
+}
+
+const EXPLICIT_LABEL_LINE_REGEX =
+  /^(?:[A-Za-z][A-Za-z0-9\s()/-]{0,60}?)\s*:\s*$/;
+
+const STANDALONE_VALUE_LINE_REGEX =
+  /^[+\d][\d\s().-]{2,34}$|^[A-Z]{2}\d{2}[\sA-Z0-9-]{11,34}$/;
+
+/**
+ * Pure, framework-independent text-span detection reusing the exact same rules
+ * as Visual Privacy Engine v0.1. Never includes raw matched text or surrounding
+ * sensitive values in the returned span metadata.
+ *
+ * Multiline text is processed line-by-line while preserving exact global
+ * character offsets (including CRLF/LF/CR line endings), supporting:
+ * - Full multiline PEM private key blocks.
+ * - Bounded previous-line label context ONLY when the previous line is an
+ *   explicit label ending in ":" and the current line is a standalone value.
+ */
+export function detectSensitiveTextSpans(
+  text: string,
+  options?: DetectTextSpansOptions
+): TextDetectionSpan[] {
+  if (!text) return [];
+
+  const hintLower = options?.contextHint?.trim()
+    ? options.contextHint.trim().toLowerCase()
+    : '';
+
+  const allAccepted: TextDetectionSpan[] = [];
+
+  // 1. Detect full multiline PEM private key blocks first so body/footer never survive
+  const pemBlockRegex =
+    /-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----[\s\S]*?-----END\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----/g;
+  const pemBlockRanges: Array<{ start: number; end: number }> = [];
+  let pemBlockMatch: RegExpExecArray | null;
+  while ((pemBlockMatch = pemBlockRegex.exec(text)) !== null) {
+    const start = pemBlockMatch.index;
+    const end = start + pemBlockMatch[0].length;
+    pemBlockRanges.push({ start, end });
+    allAccepted.push({
+      category: 'api_key',
+      categoryLabel: CATEGORY_LABELS.api_key,
+      certainty: 'confirmed',
+      ruleName: 'PEM Private Key Block',
+      validationNote: 'Matched complete PEM private key block',
+      patternConfidence: 99,
+      priority: 100,
+      start,
+      end,
+      tokenLength: end - start,
+    });
+  }
+
+  // 2. Line-by-line detection with bounded previous-line explicit label context
+  const lineBreakRegex = /\r\n|\n|\r/g;
+  let lineStart = 0;
+  let prevExplicitLabelLower = '';
+
+  while (lineStart <= text.length) {
+    lineBreakRegex.lastIndex = lineStart;
+    const br = lineBreakRegex.exec(text);
+    const lineEnd = br ? br.index : text.length;
+    const lineText = text.slice(lineStart, lineEnd);
+    const trimmed = lineText.trim();
+
+    if (trimmed.length > 0) {
+      const fullyInsidePem = pemBlockRanges.some(
+        (r) => lineStart >= r.start && lineEnd <= r.end
+      );
+      if (!fullyInsidePem) {
+        const usePrevLabel =
+          prevExplicitLabelLower.length > 0 && STANDALONE_VALUE_LINE_REGEX.test(trimmed);
+        const contextParts: string[] = [];
+        if (hintLower) contextParts.push(hintLower);
+        if (usePrevLabel) contextParts.push(prevExplicitLabelLower);
+        contextParts.push(lineText.toLowerCase());
+        const lineLower = contextParts.join(' ');
+
+        const rawCandidates = detectInLine(lineText, lineLower);
+        const accepted = deduplicateCandidates(rawCandidates);
+        for (const cand of accepted) {
+          const absStart = lineStart + cand.start;
+          const absEnd = lineStart + cand.end;
+          const overlapsPem = pemBlockRanges.some(
+            (r) => absStart < r.end && absEnd > r.start
+          );
+          if (!overlapsPem) {
+            allAccepted.push({
+              ...cand,
+              start: absStart,
+              end: absEnd,
+            });
+          }
+        }
+      }
+
+      // Only carry forward an explicit label line ending with ":" (never ordinary sentences/values)
+      if (EXPLICIT_LABEL_LINE_REGEX.test(trimmed)) {
+        prevExplicitLabelLower = trimmed.toLowerCase();
+      } else {
+        prevExplicitLabelLower = '';
+      }
+    } else {
+      // Blank line resets previous-line label propagation
+      prevExplicitLabelLower = '';
+    }
+
+    if (!br) break;
+    lineStart = br.index + br[0].length;
+  }
+
+  allAccepted.sort((a, b) => a.start - b.start);
+  return allAccepted;
 }
 
 export function detectSensitiveRegions(
@@ -653,28 +907,8 @@ export function detectSensitiveRegions(
     const reconstructed = parts.join('');
     if (!reconstructed.trim()) continue;
 
-    const rawCandidates = detectInLine(reconstructed, reconstructed.toLowerCase());
-    if (rawCandidates.length === 0) continue;
-
-    // Sort highest priority and confirmed certainty first for clean deduplication
-    rawCandidates.sort((a, b) => {
-      if (a.certainty !== b.certainty) return a.certainty === 'confirmed' ? -1 : 1;
-      if (b.priority !== a.priority) return b.priority - a.priority;
-      return b.end - b.start - (a.end - a.start);
-    });
-
-    const accepted: InternalCandidate[] = [];
-    for (const cand of rawCandidates) {
-      const overlaps = accepted.some(
-        (existing) => spanOverlapRatio(cand.start, cand.end, existing.start, existing.end) > 0.35
-      );
-      if (!overlaps) {
-        accepted.push(cand);
-      }
-    }
-
-    // Re-sort left to right on the line for clean reading order in the dashboard
-    accepted.sort((a, b) => a.start - b.start);
+    const accepted = detectSensitiveTextSpans(reconstructed);
+    if (accepted.length === 0) continue;
 
     for (const cand of accepted) {
       const resolved = computeSpanBoundingBox(spans, cand.start, cand.end, imageWidth, imageHeight);

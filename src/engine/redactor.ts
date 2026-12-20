@@ -1,33 +1,16 @@
 import { isValidBoundingBox } from './detectors';
+import { isCategoryProtected } from './policy';
 import type {
   DetectionRecord,
   PrivacyPolicyConfig,
   RawDetectionCandidate,
-  SensitiveCategory,
   VerificationStatus,
 } from './types';
 
+export { isCategoryProtected };
+
 export const MIN_OCR_WORDS_FOR_VERIFICATION = 1;
 export const MIN_OCR_MEAN_CONFIDENCE = 60;
-
-export function isCategoryProtected(
-  category: SensitiveCategory,
-  policy: PrivacyPolicyConfig
-): boolean {
-  switch (category) {
-    case 'email':
-      return policy.protectEmails;
-    case 'phone':
-      return policy.protectPhones;
-    case 'bank_account':
-    case 'payment_card':
-      return policy.protectFinancial;
-    case 'api_key':
-      return policy.protectApiKeys;
-    case 'ip_address':
-      return policy.protectIpAddresses;
-  }
-}
 
 export interface OcrCoverageSummary {
   totalWordsScanned: number;
