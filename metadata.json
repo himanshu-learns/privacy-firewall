@@ -1,0 +1,6 @@
+{
+  "name": "Privacy Firewall",
+  "description": "Local-first visual privacy protection engine for computer-use AI agents. Detects and redacts sensitive data from screenshots entirely inside your browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
