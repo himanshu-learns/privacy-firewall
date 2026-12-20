@@ -22,6 +22,7 @@ import {
   type SyntheticSampleMeta,
 } from './engine/syntheticSamples';
 import { AccessibilityWorkspace } from './components/AccessibilityWorkspace';
+import { UnifiedGatewayWorkspace } from './components/UnifiedGatewayWorkspace';
 import { ComingSoonSection } from './components/ComingSoonSection';
 import { ComparisonViewport } from './components/ComparisonViewport';
 import { PrivacyDashboardPanel } from './components/PrivacyDashboardPanel';
@@ -420,6 +421,10 @@ export default function App() {
               <span className="text-xs font-mono text-[#8B98A9] whitespace-nowrap">
                 Local JSON Prototype
               </span>
+            ) : activeSection === 'gateway' ? (
+              <span className="text-xs font-mono text-[#8B98A9] whitespace-nowrap">
+                Unified v0.3 Prototype
+              </span>
             ) : (
               <button
                 type="button"
@@ -512,6 +517,8 @@ export default function App() {
             </>
           ) : activeSection === 'accessibility' ? (
             <AccessibilityWorkspace />
+          ) : activeSection === 'gateway' ? (
+            <UnifiedGatewayWorkspace />
           ) : (
             <ComingSoonSection
               section={activeSection}
