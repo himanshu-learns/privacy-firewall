@@ -463,26 +463,47 @@ export async function enqueueOcrWorkWithControl<T>(
   }
 
   const slotController = new AbortController();
+  type ResetState = 'none' | 'waiting' | 'completed' | 'timed_out';
+  let resetState: ResetState = 'none';
   let activeResetPromise: Promise<void> | null = null;
+  let resetWaitPromise: Promise<void> | null = null;
   let resetTimeoutNotified = false;
   const triggerResetOnce = (): Promise<void> | null => {
     if (!options.onResetWorker) return null;
     if (!activeResetPromise) {
       activeResetPromise = Promise.resolve()
         .then(() => options.onResetWorker!())
-        .catch(() => undefined);
+        .then(
+          () => undefined,
+          () => undefined
+        );
     }
     return activeResetPromise;
   };
 
-  const waitResetBounded = async (resetPromise: Promise<void>): Promise<void> => {
-    const outcome = await waitPromiseWithTimeout(resetPromise, resetTimeoutMs);
-    if (outcome === 'timed_out' && !resetTimeoutNotified) {
-      resetTimeoutNotified = true;
-      // R4-5 / F-05: A permanently hung reset must not deadlock the FIFO queue.
-      // Quarantine notification lets the engine discard the hung instance safely.
-      options.onResetTimeout?.();
+  // R4.1-04: Create at most ONE bounded reset wait per job so `finally` never
+  // imposes a second `resetTimeoutMs` delay after `forwardAbort` already waited.
+  const waitResetBoundedOnce = (resetPromise: Promise<void>): Promise<void> => {
+    if (resetState === 'completed' || resetState === 'timed_out') {
+      return Promise.resolve();
     }
+    if (!resetWaitPromise) {
+      resetState = 'waiting';
+      resetWaitPromise = waitPromiseWithTimeout(resetPromise, resetTimeoutMs).then((outcome) => {
+        if (outcome === 'timed_out') {
+          resetState = 'timed_out';
+          if (!resetTimeoutNotified) {
+            resetTimeoutNotified = true;
+            // R4-5 / F-05: A permanently hung reset must not deadlock the FIFO queue.
+            // Quarantine notification lets the engine discard the hung instance safely.
+            options.onResetTimeout?.();
+          }
+        } else {
+          resetState = 'completed';
+        }
+      });
+    }
+    return resetWaitPromise;
   };
 
   const forwardAbort = () => {
@@ -490,7 +511,7 @@ export async function enqueueOcrWorkWithControl<T>(
     const resetPromise = triggerResetOnce();
     if (resetPromise) {
       // Release once reset finishes OR resetTimeoutMs elapses so a hung reset cannot stall the queue.
-      void waitResetBounded(resetPromise).finally(() => releaseSlot());
+      void waitResetBoundedOnce(resetPromise).finally(() => releaseSlot());
     } else {
       releaseSlot();
     }
@@ -501,10 +522,10 @@ export async function enqueueOcrWorkWithControl<T>(
     return await work(slotController.signal);
   } finally {
     options.signal?.removeEventListener('abort', forwardAbort);
-    // CRITICAL (R3 + R4-5): Wait for reset completion up to `resetTimeoutMs` before releasing
-    // the FIFO slot so subsequent jobs never overlap a healthy reset and never deadlock on a hung reset.
+    // CRITICAL (R3 + R4-5 + R4.1-04): Reuse the single memoized bounded reset wait
+    // before releasing the FIFO slot (0ms extra delay if already completed or timed out).
     if (activeResetPromise) {
-      await waitResetBounded(activeResetPromise);
+      await waitResetBoundedOnce(activeResetPromise);
     }
     releaseSlot();
   }
@@ -569,6 +590,7 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
   // Maps each active run AbortSignal to the exact OCR worker epoch it started on,
   // preventing a late/cancelled run from terminating a newer session's worker or double-bumping epoch.
   const signalToEpoch = new WeakMap<AbortSignal, number>();
+  let cachedHasActiveOcrWorker: ((expectedEpoch?: number) => boolean) | null = null;
 
   return {
     async process(
@@ -586,7 +608,9 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         evaluateAndRedactImage,
         getOcrWorkerEpoch,
         terminateOcrWorkerIfEpoch,
+        hasActiveOcrWorkerOrInit,
       } = await import('../privacyEngine');
+      cachedHasActiveOcrWorker = hasActiveOcrWorkerOrInit;
 
       let slotEpoch: number | null = null;
 
@@ -647,10 +671,10 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         {
           signal: context.signal,
           resetTimeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS,
-          onResetWorker: () =>
-            slotEpoch !== null
-              ? terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS })
-              : undefined,
+          onResetWorker: async () => {
+            if (slotEpoch === null) return;
+            await terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS });
+          },
         }
       );
     },
@@ -660,9 +684,13 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
       onProgress,
       signal
     ): Promise<OcrExtractionResult> {
-      const { runLocalOcr, getOcrWorkerEpoch, terminateOcrWorkerIfEpoch } = await import(
-        '../privacyEngine'
-      );
+      const {
+        runLocalOcr,
+        getOcrWorkerEpoch,
+        terminateOcrWorkerIfEpoch,
+        hasActiveOcrWorkerOrInit,
+      } = await import('../privacyEngine');
+      cachedHasActiveOcrWorker = hasActiveOcrWorkerOrInit;
 
       let slotEpoch: number | null = null;
 
@@ -686,18 +714,22 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         {
           signal,
           resetTimeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS,
-          onResetWorker: () =>
-            slotEpoch !== null
-              ? terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS })
-              : undefined,
+          onResetWorker: async () => {
+            if (slotEpoch === null) return;
+            await terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS });
+          },
         }
       );
     },
 
     async runOcrHealthCheck(signal): Promise<{ healthy: boolean; detectedWords: number }> {
-      const { runLocalOcr, getOcrWorkerEpoch, terminateOcrWorkerIfEpoch } = await import(
-        '../privacyEngine'
-      );
+      const {
+        runLocalOcr,
+        getOcrWorkerEpoch,
+        terminateOcrWorkerIfEpoch,
+        hasActiveOcrWorkerOrInit,
+      } = await import('../privacyEngine');
+      cachedHasActiveOcrWorker = hasActiveOcrWorkerOrInit;
 
       let slotEpoch: number | null = null;
 
@@ -726,25 +758,36 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         {
           signal,
           resetTimeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS,
-          onResetWorker: () =>
-            slotEpoch !== null
-              ? terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS })
-              : undefined,
+          onResetWorker: async () => {
+            if (slotEpoch === null) return;
+            await terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS });
+          },
         }
       );
     },
 
-    async resetWorkerForSignal(signal: AbortSignal): Promise<void> {
+    hasActiveWorkerForSignal(signal: AbortSignal): boolean {
       const epoch = signalToEpoch.get(signal);
-      if (epoch === undefined) return;
-      signalToEpoch.delete(signal);
-      const { terminateOcrWorkerIfEpoch } = await import('../privacyEngine');
-      await terminateOcrWorkerIfEpoch(epoch);
+      if (epoch === undefined) return false;
+      if (cachedHasActiveOcrWorker) {
+        return cachedHasActiveOcrWorker(epoch);
+      }
+      return true;
     },
 
-    async resetWorker(): Promise<void> {
-      const { terminateOcrWorker } = await import('../privacyEngine');
-      await terminateOcrWorker();
+    async resetWorkerForSignal(signal: AbortSignal): Promise<boolean> {
+      const epoch = signalToEpoch.get(signal);
+      if (epoch === undefined) return false;
+      signalToEpoch.delete(signal);
+      const { terminateOcrWorkerIfEpoch } = await import('../privacyEngine');
+      return await terminateOcrWorkerIfEpoch(epoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS });
+    },
+
+    async resetWorker(): Promise<boolean> {
+      const { hasActiveOcrWorkerOrInit, terminateOcrWorker } = await import('../privacyEngine');
+      const hadActive = hasActiveOcrWorkerOrInit();
+      await terminateOcrWorker({ timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS });
+      return hadActive;
     },
   };
 }
@@ -1449,18 +1492,66 @@ export async function processUnifiedObservation(
   const runController = new AbortController();
   let workerResetTriggered = false;
 
-  const triggerWorkerReset = () => {
+  const triggerWorkerReset = async (): Promise<boolean> => {
+    const settleResetResult = async (result: Promise<boolean | void> | boolean | void): Promise<boolean> => {
+      if (typeof result === 'boolean') return result;
+      if (result === undefined || result === null) return true;
+      if (typeof (result as Promise<boolean | void>).then === 'function') {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            (result as Promise<boolean | void>).then(
+              (val) => val !== false,
+              () => false
+            ),
+            new Promise<boolean>((resolve) => {
+              timer = setTimeout(() => resolve(true), 25);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
+      return true;
+    };
+
     if (typeof visualAdapter.resetWorkerForSignal === 'function') {
-      workerResetTriggered = true;
-      void Promise.resolve(visualAdapter.resetWorkerForSignal(runController.signal)).catch(
-        () => undefined
-      );
-      return;
+      if (typeof visualAdapter.hasActiveWorkerForSignal === 'function') {
+        let hasActive = false;
+        try {
+          hasActive = visualAdapter.hasActiveWorkerForSignal(runController.signal) === true;
+        } catch {
+          workerResetTriggered = false;
+          return false;
+        }
+        if (!hasActive) {
+          workerResetTriggered = false;
+          return false;
+        }
+      }
+      try {
+        const result = visualAdapter.resetWorkerForSignal(runController.signal);
+        const triggered = await settleResetResult(result);
+        workerResetTriggered = triggered;
+        return triggered;
+      } catch {
+        workerResetTriggered = false;
+        return false;
+      }
     }
     if (typeof visualAdapter.resetWorker === 'function') {
-      workerResetTriggered = true;
-      void Promise.resolve(visualAdapter.resetWorker()).catch(() => undefined);
+      try {
+        const result = visualAdapter.resetWorker();
+        const triggered = await settleResetResult(result);
+        workerResetTriggered = triggered;
+        return triggered;
+      } catch {
+        workerResetTriggered = false;
+        return false;
+      }
     }
+    workerResetTriggered = false;
+    return false;
   };
 
   try {
@@ -1533,7 +1624,7 @@ export async function processUnifiedObservation(
       );
     } catch (err) {
       registry.invalidateSessionIfCurrent(safeSessionId, generationId);
-      triggerWorkerReset();
+      await triggerWorkerReset();
       const errMeta = classifyControlError(err, 'gateway', workerResetTriggered);
       onProgress?.({ stage: 'blocked', label: errMeta.message });
       return buildBlocked({
@@ -1911,7 +2002,7 @@ export async function processUnifiedObservation(
       const msg = err instanceof Error ? err.message : '';
       if (msg.startsWith('PROCESSING_TIMEOUT:') || msg.startsWith('PROCESSING_CANCELLED:')) {
         registry.invalidateSessionIfCurrent(safeSessionId, generationId);
-        triggerWorkerReset();
+        await triggerWorkerReset();
       }
       const classified = classifyControlError(err, 'visual', workerResetTriggered);
       return buildBlocked({
@@ -1939,6 +2030,26 @@ export async function processUnifiedObservation(
                 ),
               }
             : classified,
+      });
+    }
+
+    // R4.1-07: Immediately verify session freshness after async PNG validation completes,
+    // before constructing sanitizedImage or invoking residual OCR.
+    if (!registry.isCurrent(safeSessionId, generationId)) {
+      return buildBlocked({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        policyVersion: safePolicyVersion,
+        policyFingerprint: policySnapshot.fingerprint,
+        generationId,
+        status: 'REVIEW_REQUIRED',
+        startMs,
+        error: {
+          code: 'STALE_GENERATION',
+          channel: 'gateway',
+          message: getGatewayFailureMessage('STALE_GENERATION', 'gateway'),
+        },
       });
     }
 
@@ -2008,7 +2119,7 @@ export async function processUnifiedObservation(
       if (msg.startsWith('PROCESSING_TIMEOUT:') || msg.startsWith('PROCESSING_CANCELLED:')) {
         registry.invalidateSessionIfCurrent(safeSessionId, generationId);
         // R4-6 / F-06: Trigger worker reset BEFORE classifying so message accurately reflects reset state.
-        triggerWorkerReset();
+        await triggerWorkerReset();
       }
       const classified = classifyControlError(err, 'residual_ocr', workerResetTriggered);
       return buildBlocked({
@@ -2078,7 +2189,7 @@ export async function processUnifiedObservation(
       if (msg.startsWith('PROCESSING_TIMEOUT:') || msg.startsWith('PROCESSING_CANCELLED:')) {
         registry.invalidateSessionIfCurrent(safeSessionId, generationId);
         // R4-6 / F-06: Trigger worker reset BEFORE classifying so message accurately reflects reset state.
-        triggerWorkerReset();
+        await triggerWorkerReset();
       }
       const classified = classifyControlError(err, 'residual_ocr', workerResetTriggered);
       return buildBlocked({

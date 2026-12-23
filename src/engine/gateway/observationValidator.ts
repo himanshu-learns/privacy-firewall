@@ -45,22 +45,78 @@ const SENSITIVE_KEYWORD_REGEX =
  */
 const ALWAYS_SECRET_CONCAT_REGEX =
   /(password|passwd|apikey|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|private[-_]?key|client[-_]?secret)/i;
-const SECRET_WORD_REGEX = /secret(?!ary|ariat|ly|ive|ed)/i;
-const BEARER_BOUNDARY_REGEX = /(?:^|[-_.:])bearer/i;
-const BEARER_CAMEL_OR_SUFFIX_REGEX =
-  /[a-z0-9]Bearer(?=[A-Z0-9._:-]|$)|bearer(?:token|auth|key|val|secret|id|[A-Z0-9])/i;
 
+const SENSITIVE_SIBLING_SEGMENT_REGEX =
+  /^(?:pass|passwd|pwd|key|tok|token|auth|cred|creds|credential|val|value|secret|bearer|otp|pin|cvv|ssn)\d*$/i;
+
+function splitCamelTokens(segment: string): string[] {
+  return segment
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([A-Za-z])(\d)/g, '$1 $2')
+    .replace(/(\d)([A-Za-z])/g, '$1 $2')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * Token- and segment-aware check for concatenated credential keywords (R4.1-03 / R4-AUD-03).
+ *
+ * Security design:
+ * - A benign word (`secretary`, `secretariat`, `cupbearer`) NEVER exempts the whole identifier;
+ *   every delimiter-separated segment and camelCase token is inspected independently.
+ * - Benign exemptions require exact word form (no trailing digits, no sensitive sibling segment,
+ *   and no adjacent purely numeric suffix such as `secretariat-99`).
+ * - Rejects `cupbearer-userbearer99`, `cupbearer-mybearer123`, `secretly1234`, `secretive-val-99`,
+ *   `secreted-key-1`, `secretary-pass1`, `secretary99`, `secretariat-99`, `mySecret9911`,
+ *   `userPassword1`, `apiKeyProdVal`, `bearerToken1`, and `privateKey1`.
+ * - Preserves `secretary-notes-1`, `secretariat-doc-2`, `cupbearer-id`, and `mySecretaryNotes`.
+ *
+ * Known heuristic limitations:
+ * - Short opaque identifiers (< 16 chars) without credential keywords or prefixes cannot be
+ *   reliably distinguished from ordinary slugs; callers should always pass opaque non-sensitive IDs.
+ */
 function hasConcatenatedSecretKeyword(value: string): boolean {
   if (ALWAYS_SECRET_CONCAT_REGEX.test(value)) return true;
-  if (SECRET_WORD_REGEX.test(value)) return true;
-  if (BEARER_BOUNDARY_REGEX.test(value)) return true;
-  // Catch camelCase `myBearerToken` and suffixed `bearerToken1` / `userbearer99`,
-  // while avoiding English words like `cupbearer` and `cupbearer-id`.
-  if (/[a-z0-9]Bearer(?=[A-Z0-9._:-]|$)/.test(value)) return true;
-  if (/bearer(?=[A-Z])/.test(value)) return true;
-  if (BEARER_CAMEL_OR_SUFFIX_REGEX.test(value) && !/cupbearer(?!token|auth|key|val|secret|\d)/i.test(value)) {
-    return true;
+
+  const segments = value.split(/[-_.:]+/).filter(Boolean);
+  const hasSensitiveSibling = segments.some((seg) => SENSITIVE_SIBLING_SEGMENT_REGEX.test(seg));
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const lowerSeg = seg.toLowerCase();
+
+    // Check `secret` independently in every segment.
+    if (lowerSeg.includes('secret')) {
+      const tokens = splitCamelTokens(seg).map((t) => t.toLowerCase());
+      const hasSecretTokenOutsideBenign = tokens.some(
+        (t) => t.includes('secret') && t !== 'secretary' && t !== 'secretariat'
+      );
+      if (hasSecretTokenOutsideBenign) return true;
+
+      // Benign `secretary` / `secretariat` token inside this segment:
+      // reject if accompanied by digits inside the same segment (e.g. `secretary99`),
+      // a directly adjacent numeric-only segment (e.g. `secretariat-99`),
+      // or a sensitive sibling segment (e.g. `secretary-pass1`).
+      const hasDigitInSeg = /\d/.test(seg);
+      const nextIsPureNumber = i + 1 < segments.length && /^\d+$/.test(segments[i + 1]);
+      if (hasDigitInSeg || nextIsPureNumber || hasSensitiveSibling) {
+        return true;
+      }
+    }
+
+    // Check `bearer` independently in every segment.
+    if (lowerSeg.includes('bearer')) {
+      // Only the exact isolated English word `cupbearer` is exempted — never other segments.
+      if (lowerSeg !== 'cupbearer') {
+        return true;
+      }
+      if (hasSensitiveSibling) {
+        return true;
+      }
+    }
   }
+
   return false;
 }
 const LONG_OPAQUE_RUN_REGEX = /[A-Za-z0-9]{28,}/;

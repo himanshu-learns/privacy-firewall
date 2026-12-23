@@ -236,14 +236,22 @@ export interface VisualEngineAdapter {
   /**
    * Optional worker lifecycle hook invoked when a visual OCR operation times out
    * or is cancelled so the hung worker can be terminated and recreated safely.
+   * Returns `false` when no active worker existed to reset.
    */
-  resetWorker?(): Promise<void> | void;
+  resetWorker?(): Promise<boolean | void> | boolean | void;
+
+  /**
+   * Optional synchronous check reporting whether this adapter currently tracks
+   * an active worker/initialization for the given run AbortSignal (R4.1-05).
+   */
+  hasActiveWorkerForSignal?(signal: AbortSignal): boolean;
 
   /**
    * Optional epoch-scoped reset hook keyed to the specific run AbortSignal so
    * cancelling an older/stale run can never terminate a newer session's worker.
+   * Returns `false` when no active epoch/worker existed for the signal.
    */
-  resetWorkerForSignal?(signal: AbortSignal): Promise<void> | void;
+  resetWorkerForSignal?(signal: AbortSignal): Promise<boolean | void> | boolean | void;
 }
 
 /**
