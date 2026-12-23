@@ -1,12 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Eye, EyeOff, Lock, ScanLine } from 'lucide-react';
 import {
+  byteArraysEqual,
   getVerificationStatusCopy,
   isSafePngDataUriFormat,
   isValidImageDimension,
   resolveVerificationStatus,
   stripStatusPrefix,
-  validateSanitizedPngDataUrl,
+  validateSanitizedPngDataUrlAsync,
   type EngineProcessingResult,
   type OcrPipelineStatus,
   type OcrProgressUpdate,
@@ -34,23 +35,58 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
 }) => {
   const [layoutMode, setLayoutMode] = useState<PreviewLayoutMode>('side_by_side');
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(false);
+  const [isSanitizedAsyncVerified, setIsSanitizedAsyncVerified] = useState(false);
 
-  const isSanitizedPngStructurallyValid = useMemo(() => {
+  useEffect(() => {
+    let cancelled = false;
+    setIsSanitizedAsyncVerified(false);
+
     if (
       !result?.sanitizedDataUrl ||
+      !result.sanitizedBlob ||
+      result.sanitizedBlob.type !== 'image/png' ||
       !result.verified ||
+      result.verificationStatus !== 'VERIFIED' ||
       !isValidImageDimension(result.imageWidth) ||
       !isValidImageDimension(result.imageHeight) ||
       !isSafePngDataUriFormat(result.sanitizedDataUrl)
     ) {
-      return false;
+      return () => {
+        cancelled = true;
+      };
     }
-    return validateSanitizedPngDataUrl(
-      result.sanitizedDataUrl,
-      result.imageWidth,
-      result.imageHeight
-    ).ok;
-  }, [result?.sanitizedDataUrl, result?.verified, result?.imageWidth, result?.imageHeight]);
+
+    const dataUrl = result.sanitizedDataUrl;
+    const blob = result.sanitizedBlob;
+    const width = result.imageWidth;
+    const height = result.imageHeight;
+
+    void Promise.all([
+      validateSanitizedPngDataUrlAsync(dataUrl, width, height),
+      blob.arrayBuffer(),
+    ])
+      .then(([validation, blobBuffer]) => {
+        if (cancelled) return;
+        const bytesMatch = validation.ok && byteArraysEqual(new Uint8Array(blobBuffer), validation.bytes);
+        setIsSanitizedAsyncVerified(bytesMatch);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setIsSanitizedAsyncVerified(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    result?.sanitizedDataUrl,
+    result?.sanitizedBlob,
+    result?.verified,
+    result?.verificationStatus,
+    result?.imageWidth,
+    result?.imageHeight,
+  ]);
 
   const showOriginal = layoutMode === 'side_by_side' || layoutMode === 'original';
   const showSanitized = layoutMode === 'side_by_side' || layoutMode === 'sanitized';
@@ -266,7 +302,7 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
               </div>
 
               <div className="relative rounded-md border border-[#1E2936] bg-[#070A0E] overflow-hidden">
-                {isSanitizedPngStructurallyValid && result?.sanitizedDataUrl ? (
+                {isSanitizedAsyncVerified && result?.sanitizedDataUrl ? (
                   <img
                     src={result.sanitizedDataUrl}
                     alt="Sanitized screenshot with opaque black redaction masks"

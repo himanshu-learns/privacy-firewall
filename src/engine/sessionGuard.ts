@@ -1,4 +1,12 @@
 import type { EngineProcessingResult, OcrPipelineStatus } from './types';
+import {
+  byteArraysEqual,
+  isSafePngDataUriFormat,
+  isValidImageDimension,
+  MAX_SANITIZED_PNG_BYTES,
+  validateSanitizedPngDataUrl,
+  validateSanitizedPngDataUrlAsync,
+} from './gateway/imageValidator';
 
 export interface ProcessingGenerationSnapshot {
   activeGenerationId: number;
@@ -69,9 +77,58 @@ export function canExportSanitizedResult(input: ExportEligibilityInput): boolean
   if (result.verificationStatus !== 'VERIFIED') return false;
   if (!result.verified) return false;
   if (!result.sanitizedBlob || !result.sanitizedDataUrl) return false;
+  if (result.sanitizedBlob.type !== 'image/png') return false;
+  if (result.sanitizedBlob.size <= 0 || result.sanitizedBlob.size > MAX_SANITIZED_PNG_BYTES) {
+    return false;
+  }
+  if (
+    !isValidImageDimension(result.imageWidth) ||
+    !isValidImageDimension(result.imageHeight) ||
+    !isSafePngDataUriFormat(result.sanitizedDataUrl)
+  ) {
+    return false;
+  }
   if (resultGenerationId === null || resultGenerationId !== activeGenerationId) {
+    return false;
+  }
+  if (
+    !validateSanitizedPngDataUrl(
+      result.sanitizedDataUrl,
+      result.imageWidth,
+      result.imageHeight
+    ).ok
+  ) {
     return false;
   }
 
   return true;
+}
+
+/**
+ * Authoritative asynchronous export check for standalone v0.1 visual results (R4.2-AUD-01).
+ * Runs full bounded zlib decompression, scanline filter verification, and strict
+ * byte-for-byte equality between `sanitizedDataUrl` and `sanitizedBlob`.
+ */
+export async function canExportSanitizedResultAsync(
+  input: ExportEligibilityInput
+): Promise<boolean> {
+  if (!canExportSanitizedResult(input)) return false;
+  const result = input.result;
+  if (!result || !result.sanitizedBlob || !result.sanitizedDataUrl) return false;
+
+  try {
+    const [pngValidation, blobBuffer] = await Promise.all([
+      validateSanitizedPngDataUrlAsync(
+        result.sanitizedDataUrl,
+        result.imageWidth,
+        result.imageHeight
+      ),
+      result.sanitizedBlob.arrayBuffer(),
+    ]);
+    if (!pngValidation.ok) return false;
+    const blobBytes = new Uint8Array(blobBuffer);
+    return byteArraysEqual(blobBytes, pngValidation.bytes);
+  } catch {
+    return false;
+  }
 }

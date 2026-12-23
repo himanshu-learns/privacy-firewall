@@ -58,6 +58,97 @@ export const DEFAULT_GATEWAY_TIMEOUT_MS = 45_000;
 const GATEWAY_OCR_RESET_TIMEOUT_MS = 5_000;
 export const MIN_RESIDUAL_OCR_CONFIDENCE = 45;
 
+/**
+ * Module-private unforgeable verification registries (R4.2-AUD-01).
+ * Entries are ONLY added inside `finalizeUnifiedResult()` after strict asynchronous
+ * PNG decompression/filter validation, Blob byte-equality verification, metadata
+ * zero-leak auditing, and atomic session-generation commit inside
+ * `processUnifiedObservation()`. No public minting or registration function is exported.
+ */
+interface VerifiedImageRecord {
+  readonly width: number;
+  readonly height: number;
+  readonly mimeType: 'image/png';
+  readonly dataUrl: string;
+  readonly blob: Blob;
+  readonly blobSize: number;
+  readonly blobType: 'image/png';
+  readonly canonicalBytes: Uint8Array;
+}
+
+interface VerifiedResultRecord {
+  readonly sessionId: string;
+  readonly observationId: string;
+  readonly capturedAt: string;
+  readonly policyVersion: string;
+  readonly policyFingerprint: string;
+  readonly generationId: number;
+  readonly sanitizedImage: SanitizedImageOutput;
+  readonly sanitizedAccessibilityTree: NonNullable<
+    UnifiedObservationResult['sanitizedAccessibilityTree']
+  >;
+}
+
+const verifiedSanitizedImages = new WeakMap<SanitizedImageOutput, VerifiedImageRecord>();
+const verifiedUnifiedResults = new WeakMap<UnifiedObservationResult, VerifiedResultRecord>();
+
+/**
+ * Read-only runtime check verifying that a `SanitizedImageOutput` object was issued
+ * by the authoritative gateway after strict async PNG validation, remains frozen,
+ * and has not had any field swapped or altered. Cannot mint credentials.
+ */
+export function isGatewayVerifiedSanitizedImage(
+  image: SanitizedImageOutput | null | undefined
+): image is SanitizedImageOutput {
+  if (!image || typeof image !== 'object') return false;
+  const record = verifiedSanitizedImages.get(image);
+  if (!record) return false;
+  if (!Object.isFrozen(image)) return false;
+  if (image.width !== record.width || image.height !== record.height) return false;
+  if (image.mimeType !== 'image/png' || image.mimeType !== record.mimeType) return false;
+  if (image.dataUrl !== record.dataUrl) return false;
+  if (image.blob !== record.blob) return false;
+  if (image.blob.size !== record.blobSize || image.blob.type !== record.blobType) return false;
+  if (
+    !isValidImageDimension(record.width) ||
+    !isValidImageDimension(record.height) ||
+    !isSafePngDataUriFormat(record.dataUrl)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Read-only runtime check verifying that a `UnifiedObservationResult` object was
+ * produced and committed by the authoritative gateway, remains frozen, binds cleanly
+ * to its issued `sanitizedImage` and metadata, and passes all verification invariants.
+ * Cannot mint credentials.
+ */
+export function isGatewayVerifiedResult(
+  result: UnifiedObservationResult | null | undefined
+): result is UnifiedObservationResult {
+  if (!result || typeof result !== 'object') return false;
+  const record = verifiedUnifiedResults.get(result);
+  if (!record) return false;
+  if (!Object.isFrozen(result)) return false;
+  if (result.sessionId !== record.sessionId) return false;
+  if (result.observationId !== record.observationId) return false;
+  if (result.capturedAt !== record.capturedAt) return false;
+  if (result.policyVersion !== record.policyVersion) return false;
+  if (result.policyFingerprint !== record.policyFingerprint) return false;
+  if (!result.policyFingerprintVerified || !result.policyFingerprint) return false;
+  if (result.generationId !== record.generationId) return false;
+  if (result.verificationStatus !== 'VERIFIED') return false;
+  if (!result.verified || !result.exportable) return false;
+  if (!result.residualOcrVerification.checked || !result.residualOcrVerification.passed) {
+    return false;
+  }
+  if (result.sanitizedImage !== record.sanitizedImage) return false;
+  if (result.sanitizedAccessibilityTree !== record.sanitizedAccessibilityTree) return false;
+  return isGatewayVerifiedSanitizedImage(result.sanitizedImage);
+}
+
 const WITHHELD_NOTE = '[Withheld due to metadata privacy verification failure]';
 
 const ALLOWED_SENSITIVE_CATEGORIES: ReadonlySet<string> = new Set<SensitiveCategory>([
@@ -1090,6 +1181,7 @@ function finalizeUnifiedResult(params: {
   residualOcrVerification: ResidualOcrVerificationSummary;
   safeErrorMetadata: SafeErrorMetadata | null;
   rawChannelNotesToAudit?: ReadonlyArray<string | undefined>;
+  internalVerifiedImageRecord?: VerifiedImageRecord;
 }): UnifiedObservationResult {
   const safeSessionId = sanitizeIdentifierForOutput(
     params.sessionId,
@@ -1164,15 +1256,40 @@ function finalizeUnifiedResult(params: {
     };
   }
 
-  // Enforce atomic invariant: unsuccessful status can NEVER carry exportable outputs.
+  // Enforce atomic invariant: unsuccessful status or unverified image capability
+  // can NEVER carry exportable outputs or receive gateway verification credentials.
+  const hasValidInternalCapability =
+    params.sanitizedImage !== null &&
+    params.internalVerifiedImageRecord !== undefined &&
+    params.sanitizedImage.width === params.internalVerifiedImageRecord.width &&
+    params.sanitizedImage.height === params.internalVerifiedImageRecord.height &&
+    params.sanitizedImage.mimeType === 'image/png' &&
+    params.sanitizedImage.dataUrl === params.internalVerifiedImageRecord.dataUrl &&
+    params.sanitizedImage.blob === params.internalVerifiedImageRecord.blob &&
+    params.sanitizedImage.blob.size === params.internalVerifiedImageRecord.blobSize &&
+    params.sanitizedImage.blob.type === 'image/png';
+
   const canPublish =
     params.status === 'VERIFIED' &&
     params.verified === true &&
     params.exportable === true &&
+    params.policyFingerprintVerified === true &&
+    typeof params.policyFingerprint === 'string' &&
+    params.policyFingerprint.length > 0 &&
+    params.residualOcrVerification.checked === true &&
+    params.residualOcrVerification.passed === true &&
+    hasValidInternalCapability &&
     params.sanitizedImage !== null &&
     params.sanitizedAccessibilityTree !== null;
 
-  return {
+  const publishedImage = canPublish && params.sanitizedImage
+    ? Object.isFrozen(params.sanitizedImage)
+      ? params.sanitizedImage
+      : Object.freeze(params.sanitizedImage)
+    : null;
+  const publishedTree = canPublish ? params.sanitizedAccessibilityTree : null;
+
+  const finalResult: UnifiedObservationResult = {
     sessionId: safeSessionId,
     observationId: safeObservationId,
     capturedAt: safeCapturedAt,
@@ -1183,8 +1300,8 @@ function finalizeUnifiedResult(params: {
     verificationStatus: params.status,
     verified: canPublish,
     exportable: canPublish,
-    sanitizedImage: canPublish ? params.sanitizedImage : null,
-    sanitizedAccessibilityTree: canPublish ? params.sanitizedAccessibilityTree : null,
+    sanitizedImage: publishedImage,
+    sanitizedAccessibilityTree: publishedTree,
     combinedDetectionMetadata: params.combinedDetectionMetadata,
     visualVerification: params.visualVerification,
     accessibilityVerification: params.accessibilityVerification,
@@ -1192,6 +1309,30 @@ function finalizeUnifiedResult(params: {
     processingDurationMs: Math.max(0, Math.round(nowMs() - params.startMs)),
     safeErrorMetadata: canPublish ? null : params.safeErrorMetadata,
   };
+
+  Object.freeze(finalResult);
+
+  if (
+    canPublish &&
+    publishedImage &&
+    publishedTree &&
+    params.internalVerifiedImageRecord &&
+    params.policyFingerprint
+  ) {
+    verifiedSanitizedImages.set(publishedImage, params.internalVerifiedImageRecord);
+    verifiedUnifiedResults.set(finalResult, {
+      sessionId: safeSessionId,
+      observationId: safeObservationId,
+      capturedAt: safeCapturedAt,
+      policyVersion: safePolicyVersion,
+      policyFingerprint: params.policyFingerprint,
+      generationId: params.generationId,
+      sanitizedImage: publishedImage,
+      sanitizedAccessibilityTree: publishedTree,
+    });
+  }
+
+  return finalResult;
 }
 
 function buildBlocked(params: {
@@ -2207,13 +2348,26 @@ export async function processUnifiedObservation(
     // Derive the published Blob strictly from the validated PNG bytes (never pass through untrusted adapter Blob).
     const canonicalPngBytes = new Uint8Array(pngValidation.bytes.byteLength);
     canonicalPngBytes.set(pngValidation.bytes);
-    const sanitizedImage: SanitizedImageOutput = {
+    const canonicalRecordBytes = new Uint8Array(canonicalPngBytes.byteLength);
+    canonicalRecordBytes.set(canonicalPngBytes);
+    const canonicalBlob = new Blob([canonicalPngBytes], { type: 'image/png' });
+    const sanitizedImage: SanitizedImageOutput = Object.freeze({
       width: pngValidation.width,
       height: pngValidation.height,
       mimeType: 'image/png',
       dataUrl: visRes.sanitizedDataUrl,
-      blob: new Blob([canonicalPngBytes], { type: 'image/png' }),
-    };
+      blob: canonicalBlob,
+    });
+    const internalVerifiedImageRecord: VerifiedImageRecord = Object.freeze({
+      width: pngValidation.width,
+      height: pngValidation.height,
+      mimeType: 'image/png',
+      dataUrl: visRes.sanitizedDataUrl,
+      blob: canonicalBlob,
+      blobSize: canonicalBlob.size,
+      blobType: 'image/png',
+      canonicalBytes: canonicalRecordBytes,
+    });
 
     // Post-redaction second OCR + residual sensitive text detection on sanitized PNG
     onProgress?.({ stage: 'residual_ocr_check', label: 'Running post-redaction OCR verification on sanitized PNG' });
@@ -2480,6 +2634,7 @@ export async function processUnifiedObservation(
       residualOcrVerification: residualEval.summary,
       safeErrorMetadata: null,
       rawChannelNotesToAudit,
+      internalVerifiedImageRecord,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
@@ -2509,6 +2664,8 @@ export function canExportUnifiedObservation(
   registry: SessionGenerationRegistry
 ): boolean {
   if (!result) return false;
+  if (!isGatewayVerifiedResult(result)) return false;
+  if (!isGatewayVerifiedSanitizedImage(result.sanitizedImage)) return false;
   if (result.verificationStatus !== 'VERIFIED') return false;
   if (!result.verified || !result.exportable) return false;
   if (!result.policyFingerprintVerified || !result.policyFingerprint) return false;
