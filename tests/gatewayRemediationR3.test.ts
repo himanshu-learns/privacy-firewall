@@ -26,7 +26,8 @@ import {
   createValidTestPngDataUrl,
 } from './helpers/pngFixture.ts';
 
-const VALID_PNG_800X600 = createValidTestPngDataUrl(800, 600);
+const VALID_PNG_800X600_BUF = createValidTestPngBuffer(800, 600);
+const VALID_PNG_800X600 = `data:image/png;base64,${VALID_PNG_800X600_BUF.toString('base64')}`;
 const VALID_PNG_400X300 = createValidTestPngDataUrl(400, 300);
 
 function makeImg(width = 800, height = 600): SourceImagePayload {
@@ -78,7 +79,7 @@ function makeVisResult(overrides: Partial<EngineProcessingResult> = {}): EngineP
     uncertainDetections: [],
     redactedCount: 1,
     categoriesDetected: ['email'],
-    sanitizedBlob: new Blob(['png'], { type: 'image/png' }),
+    sanitizedBlob: new Blob([new Uint8Array(VALID_PNG_800X600_BUF)], { type: 'image/png' }),
     sanitizedDataUrl: VALID_PNG_800X600,
     ...overrides,
   };

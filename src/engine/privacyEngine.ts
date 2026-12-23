@@ -13,27 +13,125 @@ import type {
   SourceImagePayload,
 } from './types';
 
+/**
+ * Self-hosted, version-pinned Tesseract.js runtime asset configuration (R4-1 / F-01).
+ *
+ * Assets staged under `public/tesseract/`:
+ * - `worker.min.js` from `tesseract.js@7.0.0`
+ * - `core/tesseract-core-*-lstm.wasm{,.js}` from `tesseract.js-core@7.0.0`
+ * - `lang-data/eng.traineddata.gz` from `@tesseract.js-data/eng@4.0.0_best_int`
+ *
+ * NOTE: Self-hosting eliminates Tesseract runtime CDN requests (`cdn.jsdelivr.net`),
+ * and `workerBlobURL: false` loads the worker directly from same-origin static assets.
+ * Check `index.html` separately for any external font dependencies before assuming
+ * full air-gapped operation.
+ */
+export const LOCAL_OCR_ASSET_CONFIG = Object.freeze({
+  tesseractVersion: '7.0.0',
+  coreVersion: '7.0.0',
+  langDataVersion: '4.0.0_best_int',
+  lang: 'eng',
+  workerPath: '/tesseract/worker.min.js',
+  corePath: '/tesseract/core',
+  langPath: '/tesseract/lang-data',
+  workerBlobURL: false as const,
+  gzip: true as const,
+  cacheMethod: 'none' as const,
+});
+
+export type OcrWorkerState =
+  | 'idle'
+  | 'initializing'
+  | 'healthy'
+  | 'resetting'
+  | 'timed_out'
+  | 'quarantined';
+
+export const DEFAULT_OCR_RESET_TIMEOUT_MS = 5_000;
+
+export function resolveLocalOcrWorkerOptions(
+  originOverride?: string
+): {
+  workerPath: string;
+  corePath: string;
+  langPath: string;
+  workerBlobURL: false;
+  gzip: true;
+  cacheMethod: 'none';
+} {
+  const origin =
+    originOverride ??
+    (typeof window !== 'undefined' &&
+    window.location &&
+    typeof window.location.origin === 'string' &&
+    window.location.origin !== 'null'
+      ? window.location.origin.replace(/\/$/, '')
+      : '');
+  return {
+    workerPath: `${origin}${LOCAL_OCR_ASSET_CONFIG.workerPath}`,
+    corePath: `${origin}${LOCAL_OCR_ASSET_CONFIG.corePath}`,
+    langPath: `${origin}${LOCAL_OCR_ASSET_CONFIG.langPath}`,
+    workerBlobURL: LOCAL_OCR_ASSET_CONFIG.workerBlobURL,
+    gzip: LOCAL_OCR_ASSET_CONFIG.gzip,
+    cacheMethod: LOCAL_OCR_ASSET_CONFIG.cacheMethod,
+  };
+}
+
 let sharedWorkerPromise: Promise<Worker> | null = null;
 let currentWorkerInstance: Worker | null = null;
 let workerEpoch = 0;
-let pendingResetPromise: Promise<void> | null = null;
-let pendingResetEpoch = -1;
+let workerState: OcrWorkerState = 'idle';
+let quarantinedEpochCount = 0;
+const activeResetsByEpoch = new Map<number, Promise<void>>();
+const quarantinedEpochs = new Set<number>();
 let activeProgressCallback: ((update: OcrProgressUpdate) => void) | null = null;
 let activeProgressEpoch = -1;
 
+export function getOcrWorkerState(): OcrWorkerState {
+  return workerState;
+}
+
+export function getQuarantinedWorkerCount(): number {
+  return quarantinedEpochCount;
+}
+
+async function awaitWithTimeout(
+  promise: Promise<void>,
+  timeoutMs: number
+): Promise<'completed' | 'timed_out'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.then(
+        () => 'completed' as const,
+        () => 'completed' as const
+      ),
+      new Promise<'timed_out'>((resolve) => {
+        timer = setTimeout(() => resolve('timed_out'), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function getLocalOcrWorker(expectedEpoch: number): Promise<Worker> {
-  if (expectedEpoch !== workerEpoch) {
+  if (expectedEpoch !== workerEpoch || quarantinedEpochs.has(expectedEpoch)) {
     throw new Error('PROCESSING_CANCELLED: OCR worker was reset before initialization completed.');
   }
-  if (pendingResetPromise) {
-    await pendingResetPromise;
-    if (expectedEpoch !== workerEpoch) {
+  const priorReset = activeResetsByEpoch.get(expectedEpoch - 1);
+  if (priorReset) {
+    await awaitWithTimeout(priorReset, DEFAULT_OCR_RESET_TIMEOUT_MS);
+    if (expectedEpoch !== workerEpoch || quarantinedEpochs.has(expectedEpoch)) {
       throw new Error('PROCESSING_CANCELLED: OCR worker was reset while waiting for prior termination.');
     }
   }
   if (!sharedWorkerPromise) {
     const createEpoch = workerEpoch;
-    const promise = createWorker('eng', 1, {
+    workerState = 'initializing';
+    const localOptions = resolveLocalOcrWorkerOptions();
+    const promise = createWorker(LOCAL_OCR_ASSET_CONFIG.lang, 1, {
+      ...localOptions,
       logger: (msg) => {
         if (!activeProgressCallback || activeProgressEpoch !== createEpoch) return;
         const pct = Math.round((msg.progress ?? 0) * 100);
@@ -54,25 +152,29 @@ async function getLocalOcrWorker(expectedEpoch: number): Promise<Worker> {
       },
     })
       .then((worker) => {
-        if (createEpoch !== workerEpoch) {
-          // Worker finished initializing after a reset/termination; immediately dispose it.
+        if (createEpoch !== workerEpoch || quarantinedEpochs.has(createEpoch)) {
+          // Worker finished initializing after a reset/quarantine; immediately dispose it.
           void worker.terminate().catch(() => undefined);
           throw new Error('PROCESSING_CANCELLED: OCR worker was terminated during initialization.');
         }
         currentWorkerInstance = worker;
+        workerState = 'healthy';
         return worker;
       })
       .catch((err) => {
         if (createEpoch === workerEpoch) {
           sharedWorkerPromise = null;
           currentWorkerInstance = null;
+          if (!quarantinedEpochs.has(createEpoch)) {
+            workerState = 'idle';
+          }
         }
         throw err;
       });
     sharedWorkerPromise = promise;
   }
   const worker = await sharedWorkerPromise;
-  if (expectedEpoch !== workerEpoch) {
+  if (expectedEpoch !== workerEpoch || quarantinedEpochs.has(expectedEpoch)) {
     throw new Error('PROCESSING_CANCELLED: OCR worker was reset while waiting for initialization.');
   }
   return worker;
@@ -82,25 +184,35 @@ export function getOcrWorkerEpoch(): number {
   return workerEpoch;
 }
 
-export async function terminateOcrWorkerIfEpoch(expectedEpoch: number): Promise<void> {
+export async function terminateOcrWorkerIfEpoch(
+  expectedEpoch: number,
+  options?: { timeoutMs?: number }
+): Promise<void> {
   if (expectedEpoch !== workerEpoch) {
-    // If a reset for this exact epoch is still in flight, wait for it instead of returning early
-    // or bumping workerEpoch a second time.
-    if (pendingResetEpoch === expectedEpoch && pendingResetPromise) {
-      await pendingResetPromise;
+    // Wait for the in-flight reset of this exact epoch (bounded) without overwriting other epochs.
+    const existingReset = activeResetsByEpoch.get(expectedEpoch);
+    if (existingReset) {
+      await awaitWithTimeout(existingReset, options?.timeoutMs ?? DEFAULT_OCR_RESET_TIMEOUT_MS);
     }
     return;
   }
-  await terminateOcrWorker();
+  await terminateOcrWorker(options);
 }
 
-export async function awaitPendingOcrReset(): Promise<void> {
-  if (pendingResetPromise) {
-    await pendingResetPromise;
-  }
+export async function awaitPendingOcrReset(timeoutMs = DEFAULT_OCR_RESET_TIMEOUT_MS): Promise<void> {
+  const pending = Array.from(activeResetsByEpoch.values());
+  if (pending.length === 0) return;
+  await awaitWithTimeout(
+    Promise.allSettled(pending).then(() => undefined),
+    timeoutMs
+  );
 }
 
-export async function terminateOcrWorker(): Promise<void> {
+export async function terminateOcrWorker(options?: {
+  timeoutMs?: number;
+  markTimedOut?: boolean;
+}): Promise<void> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_OCR_RESET_TIMEOUT_MS;
   const closingEpoch = workerEpoch;
   workerEpoch += 1;
   const workerToTerminate = currentWorkerInstance;
@@ -109,18 +221,22 @@ export async function terminateOcrWorker(): Promise<void> {
   sharedWorkerPromise = null;
   activeProgressCallback = null;
   activeProgressEpoch = -1;
+  workerState = options?.markTimedOut ? 'timed_out' : 'resetting';
 
-  const priorReset = pendingResetPromise;
+  const priorResets = Array.from(activeResetsByEpoch.values());
 
   const resetTask = (async () => {
-    if (priorReset) {
-      await priorReset.catch(() => undefined);
+    if (priorResets.length > 0) {
+      await awaitWithTimeout(
+        Promise.allSettled(priorResets).then(() => undefined),
+        timeoutMs
+      );
     }
     if (workerToTerminate) {
       try {
         await workerToTerminate.terminate();
       } catch {
-        // Ignore termination errors from already-stopped/hung workers
+        // Ignore termination errors from already-stopped/hung workers.
       }
       return;
     }
@@ -132,14 +248,27 @@ export async function terminateOcrWorker(): Promise<void> {
     }
   })();
 
-  pendingResetEpoch = closingEpoch;
-  pendingResetPromise = resetTask;
-  try {
-    await resetTask;
-  } finally {
-    if (pendingResetPromise === resetTask) {
-      pendingResetPromise = null;
-      pendingResetEpoch = -1;
+  // Track by exact epoch so concurrent terminateOcrWorker() vs terminateOcrWorkerIfEpoch()
+  // calls cannot clobber each other's pending reset tracking.
+  activeResetsByEpoch.set(closingEpoch, resetTask);
+  void resetTask.finally(() => {
+    if (activeResetsByEpoch.get(closingEpoch) === resetTask) {
+      activeResetsByEpoch.delete(closingEpoch);
+    }
+    // Only reset global state if no newer epoch has already moved on.
+    if (workerEpoch === closingEpoch + 1 && !currentWorkerInstance && !sharedWorkerPromise) {
+      if (workerState === 'resetting' || workerState === 'timed_out') {
+        workerState = 'idle';
+      }
+    }
+  });
+
+  const outcome = await awaitWithTimeout(resetTask, timeoutMs);
+  if (outcome === 'timed_out') {
+    quarantinedEpochs.add(closingEpoch);
+    quarantinedEpochCount += 1;
+    if (workerEpoch === closingEpoch + 1 && !currentWorkerInstance && !sharedWorkerPromise) {
+      workerState = 'quarantined';
     }
   }
 }

@@ -13,8 +13,12 @@ import {
   type UnifiedObservationInput,
   type VisualEngineAdapter,
 } from '../src/engine/index.ts';
-import { createValidTestPngDataUrl } from './helpers/pngFixture.ts';
+import {
+  createValidTestPngBuffer,
+  createValidTestPngDataUrl,
+} from './helpers/pngFixture.ts';
 
+const VALID_TEST_PNG_BUFFER = createValidTestPngBuffer(800, 600);
 const VALID_TEST_PNG_DATA_URL = createValidTestPngDataUrl(800, 600);
 
 function makeFakeScreenshot(width = 800, height = 600): SourceImagePayload {
@@ -69,7 +73,7 @@ function makeVerifiedVisualResult(
     redactedCount: 1,
     categoriesDetected: ['email'],
     sanitizedDataUrl: VALID_TEST_PNG_DATA_URL,
-    sanitizedBlob: new Blob(['sanitized-png'], { type: 'image/png' }),
+    sanitizedBlob: new Blob([new Uint8Array(VALID_TEST_PNG_BUFFER)], { type: 'image/png' }),
     ...overrides,
   };
 }
