@@ -20,6 +20,12 @@ import {
   verifyGatewayMetadataIsPrivacySafe,
 } from './consistencyChecker';
 import {
+  isSafePngDataUriFormat,
+  isValidImageDimension,
+  MAX_SANITIZED_PNG_BYTES,
+  validateSanitizedPngDataUrl,
+} from './imageValidator';
+import {
   FALLBACK_OBSERVATION_ID,
   FALLBACK_POLICY_VERSION,
   FALLBACK_SESSION_ID,
@@ -288,6 +294,8 @@ function getGatewayFailureMessage(
       return 'Post-redaction OCR confidence was too low to verify safe redaction; manual review required.';
     case 'VISUAL_RESIDUAL_OCR_INSUFFICIENT_COVERAGE':
       return fallback ?? 'Post-redaction OCR returned insufficient coverage to confirm redaction; export is blocked.';
+    case 'INVALID_SANITIZED_IMAGE':
+      return fallback ?? 'Sanitized image failed strict PNG integrity or dimension validation; export is blocked.';
     case 'ACCESSIBILITY_NOT_VERIFIED':
       return 'Accessibility Privacy Engine did not verify the tree; entire observation is blocked.';
     case 'METADATA_LEAK_DETECTED':
@@ -427,12 +435,23 @@ export async function enqueueOcrWorkWithControl<T>(
   }
 
   const slotController = new AbortController();
+  let activeResetPromise: Promise<void> | null = null;
+  const triggerResetOnce = (): Promise<void> | null => {
+    if (!options.onResetWorker) return null;
+    if (!activeResetPromise) {
+      activeResetPromise = Promise.resolve()
+        .then(() => options.onResetWorker!())
+        .catch(() => undefined);
+    }
+    return activeResetPromise;
+  };
+
   const forwardAbort = () => {
     slotController.abort();
-    if (options.onResetWorker) {
-      Promise.resolve(options.onResetWorker())
-        .catch(() => undefined)
-        .finally(() => releaseSlot());
+    const resetPromise = triggerResetOnce();
+    if (resetPromise) {
+      // Also release on reset completion in case `work` hangs indefinitely on abort.
+      void resetPromise.finally(() => releaseSlot());
     } else {
       releaseSlot();
     }
@@ -443,11 +462,24 @@ export async function enqueueOcrWorkWithControl<T>(
     return await work(slotController.signal);
   } finally {
     options.signal?.removeEventListener('abort', forwardAbort);
+    // CRITICAL (R3): If cancellation triggered an async worker reset, wait for it
+    // to finish before releasing this FIFO slot so subsequent jobs cannot overlap reset.
+    if (activeResetPromise) {
+      await activeResetPromise;
+    }
     releaseSlot();
   }
 }
 
-async function decodeDataUrlToCanvas(dataUrl: string): Promise<HTMLCanvasElement> {
+async function decodeDataUrlToCanvas(
+  dataUrl: string,
+  expectedWidth: number,
+  expectedHeight: number
+): Promise<HTMLCanvasElement> {
+  if (!isSafePngDataUriFormat(dataUrl)) {
+    throw new Error('INVALID_SANITIZED_IMAGE: Refusing to decode non-PNG data URI.');
+  }
+
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
     el.onload = () => resolve(el);
@@ -455,9 +487,15 @@ async function decodeDataUrlToCanvas(dataUrl: string): Promise<HTMLCanvasElement
     el.src = dataUrl;
   });
 
+  const width = img.naturalWidth || img.width;
+  const height = img.naturalHeight || img.height;
+  if (width !== expectedWidth || height !== expectedHeight) {
+    throw new Error('INVALID_SANITIZED_IMAGE: Decoded image dimensions did not match metadata.');
+  }
+
   const canvas = document.createElement('canvas');
-  canvas.width = img.naturalWidth || img.width;
-  canvas.height = img.naturalHeight || img.height;
+  canvas.width = width;
+  canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (!ctx || canvas.width <= 0 || canvas.height <= 0) {
     throw new Error('Could not acquire 2D canvas context for residual OCR verification.');
@@ -489,6 +527,10 @@ function buildHealthCheckCanvas(): HTMLCanvasElement {
  * - Drops all raw OCR text strings before returning to the gateway (boxes & counts only).
  */
 export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
+  // Maps each active run AbortSignal to the exact OCR worker epoch it started on,
+  // preventing a late/cancelled run from terminating a newer session's worker or double-bumping epoch.
+  const signalToEpoch = new WeakMap<AbortSignal, number>();
+
   return {
     async process(
       screenshot: SourceImagePayload,
@@ -500,59 +542,73 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         throw new Error('POLICY_FINGERPRINT_MISMATCH: Visual adapter rejected invalid policy snapshot.');
       }
 
-      const { processScreenshotLocally, evaluateAndRedactImage, terminateOcrWorker } = await import(
-        '../privacyEngine'
-      );
+      const {
+        processScreenshotLocally,
+        evaluateAndRedactImage,
+        getOcrWorkerEpoch,
+        terminateOcrWorkerIfEpoch,
+      } = await import('../privacyEngine');
+
+      let slotEpoch: number | null = null;
 
       return enqueueOcrWorkWithControl(
         async (slotSignal) => {
-          const out = await processScreenshotLocally(
-            screenshot,
-            verifiedSnap.policy,
-            context.onProgress,
-            slotSignal
-          );
-
-          let finalResult = out.result;
-          if (context.overrides && Object.keys(context.overrides).length > 0) {
-            const overridden = await evaluateAndRedactImage(
+          slotEpoch = getOcrWorkerEpoch();
+          if (context.signal) signalToEpoch.set(context.signal, slotEpoch);
+          try {
+            const out = await processScreenshotLocally(
               screenshot,
-              out.ocrResult,
               verifiedSnap.policy,
-              context.overrides,
-              out.candidates
+              context.onProgress,
+              slotSignal
             );
-            finalResult = overridden.result;
-          }
 
-          // Extract numeric boxes only — never forward raw OCR word/line text to gateway.
-          const wordBoxes: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
-          for (const line of out.ocrResult.lines) {
-            for (const w of line.words) {
-              wordBoxes.push({
-                x0: w.bbox.x0,
-                y0: w.bbox.y0,
-                x1: w.bbox.x1,
-                y1: w.bbox.y1,
-              });
+            let finalResult = out.result;
+            if (context.overrides && Object.keys(context.overrides).length > 0) {
+              const overridden = await evaluateAndRedactImage(
+                screenshot,
+                out.ocrResult,
+                verifiedSnap.policy,
+                context.overrides,
+                out.candidates
+              );
+              finalResult = overridden.result;
+            }
+
+            // Extract numeric boxes only — never forward raw OCR word/line text to gateway.
+            const wordBoxes: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+            for (const line of out.ocrResult.lines) {
+              for (const w of line.words) {
+                wordBoxes.push({
+                  x0: w.bbox.x0,
+                  y0: w.bbox.y0,
+                  x1: w.bbox.x1,
+                  y1: w.bbox.y1,
+                });
+              }
+            }
+
+            return {
+              observationId: context.observationId,
+              policyVersion: context.policyVersion,
+              policyFingerprint: verifiedSnap.fingerprint,
+              result: finalResult,
+              originalOcrStats: {
+                totalWords: out.ocrResult.totalWords,
+                meanConfidence: out.ocrResult.meanConfidence,
+                wordBoxes,
+              },
+            };
+          } finally {
+            if (context.signal && !context.signal.aborted) {
+              signalToEpoch.delete(context.signal);
             }
           }
-
-          return {
-            observationId: context.observationId,
-            policyVersion: context.policyVersion,
-            policyFingerprint: verifiedSnap.fingerprint,
-            result: finalResult,
-            originalOcrStats: {
-              totalWords: out.ocrResult.totalWords,
-              meanConfidence: out.ocrResult.meanConfidence,
-              wordBoxes,
-            },
-          };
         },
         {
           signal: context.signal,
-          onResetWorker: () => terminateOcrWorker(),
+          onResetWorker: () =>
+            slotEpoch !== null ? terminateOcrWorkerIfEpoch(slotEpoch) : undefined,
         }
       );
     },
@@ -562,42 +618,80 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
       onProgress,
       signal
     ): Promise<OcrExtractionResult> {
-      const { runLocalOcr, terminateOcrWorker } = await import('../privacyEngine');
+      const { runLocalOcr, getOcrWorkerEpoch, terminateOcrWorkerIfEpoch } = await import(
+        '../privacyEngine'
+      );
+
+      let slotEpoch: number | null = null;
 
       return enqueueOcrWorkWithControl(
         async (slotSignal) => {
-          const canvas = await decodeDataUrlToCanvas(sanitizedImage.dataUrl);
-          return runLocalOcr(canvas, onProgress, { signal: slotSignal });
+          slotEpoch = getOcrWorkerEpoch();
+          if (signal) signalToEpoch.set(signal, slotEpoch);
+          try {
+            const canvas = await decodeDataUrlToCanvas(
+              sanitizedImage.dataUrl,
+              sanitizedImage.width,
+              sanitizedImage.height
+            );
+            return await runLocalOcr(canvas, onProgress, { signal: slotSignal });
+          } finally {
+            if (signal && !signal.aborted) {
+              signalToEpoch.delete(signal);
+            }
+          }
         },
         {
           signal,
-          onResetWorker: () => terminateOcrWorker(),
+          onResetWorker: () =>
+            slotEpoch !== null ? terminateOcrWorkerIfEpoch(slotEpoch) : undefined,
         }
       );
     },
 
     async runOcrHealthCheck(signal): Promise<{ healthy: boolean; detectedWords: number }> {
-      const { runLocalOcr, terminateOcrWorker } = await import('../privacyEngine');
+      const { runLocalOcr, getOcrWorkerEpoch, terminateOcrWorkerIfEpoch } = await import(
+        '../privacyEngine'
+      );
+
+      let slotEpoch: number | null = null;
 
       return enqueueOcrWorkWithControl(
         async (slotSignal) => {
-          const canvas = buildHealthCheckCanvas();
-          const healthOcr = await runLocalOcr(canvas, undefined, { signal: slotSignal });
-          const detectedText = healthOcr.lines.map((l) => l.text).join(' ').toUpperCase();
-          const hasExpectedTokens =
-            detectedText.includes('HEALTH') ||
-            detectedText.includes('CHECK') ||
-            detectedText.includes('2026');
-          return {
-            healthy: healthOcr.totalWords > 0 && hasExpectedTokens,
-            detectedWords: healthOcr.totalWords,
-          };
+          slotEpoch = getOcrWorkerEpoch();
+          if (signal) signalToEpoch.set(signal, slotEpoch);
+          try {
+            const canvas = buildHealthCheckCanvas();
+            const healthOcr = await runLocalOcr(canvas, undefined, { signal: slotSignal });
+            const detectedText = healthOcr.lines.map((l) => l.text).join(' ').toUpperCase();
+            const hasExpectedTokens =
+              detectedText.includes('HEALTH') ||
+              detectedText.includes('CHECK') ||
+              detectedText.includes('2026');
+            return {
+              healthy: healthOcr.totalWords > 0 && hasExpectedTokens,
+              detectedWords: healthOcr.totalWords,
+            };
+          } finally {
+            if (signal && !signal.aborted) {
+              signalToEpoch.delete(signal);
+            }
+          }
         },
         {
           signal,
-          onResetWorker: () => terminateOcrWorker(),
+          onResetWorker: () =>
+            slotEpoch !== null ? terminateOcrWorkerIfEpoch(slotEpoch) : undefined,
         }
       );
+    },
+
+    async resetWorkerForSignal(signal: AbortSignal): Promise<void> {
+      const epoch = signalToEpoch.get(signal);
+      if (epoch === undefined) return;
+      signalToEpoch.delete(signal);
+      const { terminateOcrWorkerIfEpoch } = await import('../privacyEngine');
+      await terminateOcrWorkerIfEpoch(epoch);
     },
 
     async resetWorker(): Promise<void> {
@@ -1028,10 +1122,24 @@ async function evaluateResidualOcr(params: {
       };
     }
 
+    if (signal?.aborted) {
+      throw new Error('PROCESSING_CANCELLED: OCR health calibration cancelled before start.');
+    }
+
     let healthResult: { healthy: boolean; detectedWords: number };
     try {
       healthResult = await runHealthCheck(signal);
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) {
+        throw new Error('PROCESSING_CANCELLED: OCR health calibration aborted.');
+      }
+      if (
+        err instanceof Error &&
+        (err.message.startsWith('PROCESSING_TIMEOUT:') ||
+          err.message.startsWith('PROCESSING_CANCELLED:'))
+      ) {
+        throw err;
+      }
       return {
         failureCode: 'VISUAL_RESIDUAL_OCR_FAILED',
         summary: {
@@ -1280,6 +1388,13 @@ export async function processUnifiedObservation(
   let workerResetTriggered = false;
 
   const triggerWorkerReset = () => {
+    if (typeof visualAdapter.resetWorkerForSignal === 'function') {
+      workerResetTriggered = true;
+      void Promise.resolve(visualAdapter.resetWorkerForSignal(runController.signal)).catch(
+        () => undefined
+      );
+      return;
+    }
     if (typeof visualAdapter.resetWorker === 'function') {
       workerResetTriggered = true;
       void Promise.resolve(visualAdapter.resetWorker()).catch(() => undefined);
@@ -1673,9 +1788,48 @@ export async function processUnifiedObservation(
       });
     }
 
+    // Strict R3 sanitized PNG & dimension validation BEFORE publishing or running residual OCR
+    const blobOk =
+      typeof Blob !== 'undefined' &&
+      visRes.sanitizedBlob instanceof Blob &&
+      visRes.sanitizedBlob.size > 0 &&
+      visRes.sanitizedBlob.size <= MAX_SANITIZED_PNG_BYTES &&
+      (visRes.sanitizedBlob.type === '' || visRes.sanitizedBlob.type === 'image/png');
+    const pngValidation = validateSanitizedPngDataUrl(
+      visRes.sanitizedDataUrl,
+      visRes.imageWidth,
+      visRes.imageHeight
+    );
+    if (!blobOk || !pngValidation.ok) {
+      const reason = !blobOk
+        ? 'Sanitized image blob was missing, oversized, or used an invalid MIME type.'
+        : !pngValidation.ok
+          ? pngValidation.reason
+          : 'Sanitized image validation failed.';
+      return buildBlocked({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        policyVersion: safePolicyVersion,
+        policyFingerprint: policySnapshot.fingerprint,
+        generationId,
+        status: 'FAILED',
+        startMs,
+        visualVerification,
+        accessibilityVerification,
+        combinedDetectionMetadata,
+        rawChannelNotesToAudit,
+        error: {
+          code: 'INVALID_SANITIZED_IMAGE',
+          channel: 'visual',
+          message: getGatewayFailureMessage('INVALID_SANITIZED_IMAGE', 'visual', reason),
+        },
+      });
+    }
+
     const sanitizedImage: SanitizedImageOutput = {
-      width: visRes.imageWidth,
-      height: visRes.imageHeight,
+      width: pngValidation.width,
+      height: pngValidation.height,
       mimeType: 'image/png',
       dataUrl: visRes.sanitizedDataUrl,
       blob: visRes.sanitizedBlob,
@@ -1754,17 +1908,82 @@ export async function processUnifiedObservation(
       });
     }
 
-    const residualEval = await evaluateResidualOcr({
-      ocrResult: residualOcrOut,
-      width: sanitizedImage.width,
-      height: sanitizedImage.height,
-      visualResult: visRes,
-      originalOcrStats: visualEnv.originalOcrStats,
-      runHealthCheck: visualAdapter.runOcrHealthCheck
-        ? (sig) => visualAdapter.runOcrHealthCheck!(sig)
-        : undefined,
-      signal: runController.signal,
-    });
+    let residualEval: Awaited<ReturnType<typeof evaluateResidualOcr>>;
+    try {
+      residualEval = await raceWithTimeoutAndAbort(
+        evaluateResidualOcr({
+          ocrResult: residualOcrOut,
+          width: sanitizedImage.width,
+          height: sanitizedImage.height,
+          visualResult: visRes,
+          originalOcrStats: visualEnv.originalOcrStats,
+          runHealthCheck: visualAdapter.runOcrHealthCheck
+            ? (sig) => visualAdapter.runOcrHealthCheck!(sig)
+            : undefined,
+          signal: runController.signal,
+        }),
+        timeoutMs,
+        input.signal,
+        runController
+      );
+    } catch (err) {
+      const classified = classifyControlError(err, 'residual_ocr', workerResetTriggered);
+      if (classified.code === 'PROCESSING_TIMEOUT' || classified.code === 'PROCESSING_CANCELLED') {
+        registry.invalidateSessionIfCurrent(safeSessionId, generationId);
+        triggerWorkerReset();
+      }
+      return buildBlocked({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        policyVersion: safePolicyVersion,
+        policyFingerprint: policySnapshot.fingerprint,
+        generationId,
+        status: 'FAILED',
+        startMs,
+        visualVerification,
+        accessibilityVerification,
+        combinedDetectionMetadata,
+        rawChannelNotesToAudit,
+        residualOcrVerification: {
+          checked: true,
+          passed: false,
+          status: 'FAILED',
+          wordsDetectedAfterRedaction: 0,
+          residualDetectionCount: 0,
+          residualCategories: [],
+          healthCheckPerformed: true,
+          healthCheckPassed: false,
+          note: classified.message,
+        },
+        error:
+          classified.code === 'UNEXPECTED_GATEWAY_ERROR'
+            ? {
+                code: 'VISUAL_RESIDUAL_OCR_FAILED',
+                channel: 'residual_ocr',
+                message: getGatewayFailureMessage('VISUAL_RESIDUAL_OCR_FAILED', 'residual_ocr'),
+              }
+            : classified,
+      });
+    }
+
+    if (!registry.isCurrent(safeSessionId, generationId)) {
+      return buildBlocked({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        policyVersion: safePolicyVersion,
+        policyFingerprint: policySnapshot.fingerprint,
+        generationId,
+        status: 'REVIEW_REQUIRED',
+        startMs,
+        error: {
+          code: 'STALE_GENERATION',
+          channel: 'gateway',
+          message: getGatewayFailureMessage('STALE_GENERATION', 'gateway'),
+        },
+      });
+    }
 
     if (!residualEval.summary.passed) {
       const failStatus =
@@ -1907,6 +2126,13 @@ export function canExportUnifiedObservation(
   if (!result.policyFingerprintVerified || !result.policyFingerprint) return false;
   if (!result.residualOcrVerification.checked || !result.residualOcrVerification.passed) return false;
   if (!result.sanitizedImage || !result.sanitizedImage.blob || !result.sanitizedImage.dataUrl) return false;
+  if (
+    !isValidImageDimension(result.sanitizedImage.width) ||
+    !isValidImageDimension(result.sanitizedImage.height) ||
+    !isSafePngDataUriFormat(result.sanitizedImage.dataUrl)
+  ) {
+    return false;
+  }
   if (!result.sanitizedAccessibilityTree) return false;
   return registry.isCurrent(result.sessionId, result.generationId);
 }

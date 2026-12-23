@@ -16,6 +16,9 @@ import {
   type SourceImagePayload,
   type VisualEngineAdapter,
 } from '../src/engine/index.ts';
+import { createValidTestPngDataUrl } from './helpers/pngFixture.ts';
+
+const VALID_TEST_PNG_DATA_URL = createValidTestPngDataUrl(800, 600);
 
 function makeImg(): SourceImagePayload {
   return {
@@ -67,7 +70,7 @@ function makeVisResult(overrides: Partial<EngineProcessingResult> = {}): EngineP
     redactedCount: 1,
     categoriesDetected: ['email'],
     sanitizedBlob: new Blob(['png'], { type: 'image/png' }),
-    sanitizedDataUrl: 'data:image/png;base64,SANITIZED',
+    sanitizedDataUrl: VALID_TEST_PNG_DATA_URL,
     ...overrides,
   };
 }

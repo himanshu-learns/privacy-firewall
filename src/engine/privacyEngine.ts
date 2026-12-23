@@ -16,12 +16,20 @@ import type {
 let sharedWorkerPromise: Promise<Worker> | null = null;
 let currentWorkerInstance: Worker | null = null;
 let workerEpoch = 0;
+let pendingResetPromise: Promise<void> | null = null;
+let pendingResetEpoch = -1;
 let activeProgressCallback: ((update: OcrProgressUpdate) => void) | null = null;
 let activeProgressEpoch = -1;
 
 async function getLocalOcrWorker(expectedEpoch: number): Promise<Worker> {
   if (expectedEpoch !== workerEpoch) {
     throw new Error('PROCESSING_CANCELLED: OCR worker was reset before initialization completed.');
+  }
+  if (pendingResetPromise) {
+    await pendingResetPromise;
+    if (expectedEpoch !== workerEpoch) {
+      throw new Error('PROCESSING_CANCELLED: OCR worker was reset while waiting for prior termination.');
+    }
   }
   if (!sharedWorkerPromise) {
     const createEpoch = workerEpoch;
@@ -75,11 +83,25 @@ export function getOcrWorkerEpoch(): number {
 }
 
 export async function terminateOcrWorkerIfEpoch(expectedEpoch: number): Promise<void> {
-  if (expectedEpoch !== workerEpoch) return;
+  if (expectedEpoch !== workerEpoch) {
+    // If a reset for this exact epoch is still in flight, wait for it instead of returning early
+    // or bumping workerEpoch a second time.
+    if (pendingResetEpoch === expectedEpoch && pendingResetPromise) {
+      await pendingResetPromise;
+    }
+    return;
+  }
   await terminateOcrWorker();
 }
 
+export async function awaitPendingOcrReset(): Promise<void> {
+  if (pendingResetPromise) {
+    await pendingResetPromise;
+  }
+}
+
 export async function terminateOcrWorker(): Promise<void> {
+  const closingEpoch = workerEpoch;
   workerEpoch += 1;
   const workerToTerminate = currentWorkerInstance;
   const pendingPromise = sharedWorkerPromise;
@@ -88,20 +110,37 @@ export async function terminateOcrWorker(): Promise<void> {
   activeProgressCallback = null;
   activeProgressEpoch = -1;
 
-  if (workerToTerminate) {
-    try {
-      await workerToTerminate.terminate();
-    } catch {
-      // Ignore termination errors from already-stopped/hung workers
-    }
-    return;
-  }
+  const priorReset = pendingResetPromise;
 
-  if (pendingPromise) {
-    // Do not deadlock if creation is hung; attach cleanup if it resolves later.
-    pendingPromise
-      .then((w) => w.terminate().catch(() => undefined))
-      .catch(() => undefined);
+  const resetTask = (async () => {
+    if (priorReset) {
+      await priorReset.catch(() => undefined);
+    }
+    if (workerToTerminate) {
+      try {
+        await workerToTerminate.terminate();
+      } catch {
+        // Ignore termination errors from already-stopped/hung workers
+      }
+      return;
+    }
+    if (pendingPromise) {
+      // Do not deadlock if creation is hung; attach cleanup if it resolves later.
+      pendingPromise
+        .then((w) => w.terminate().catch(() => undefined))
+        .catch(() => undefined);
+    }
+  })();
+
+  pendingResetEpoch = closingEpoch;
+  pendingResetPromise = resetTask;
+  try {
+    await resetTask;
+  } finally {
+    if (pendingResetPromise === resetTask) {
+      pendingResetPromise = null;
+      pendingResetEpoch = -1;
+    }
   }
 }
 
