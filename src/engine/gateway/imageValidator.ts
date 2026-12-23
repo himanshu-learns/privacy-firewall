@@ -343,6 +343,10 @@ function validateZlibHeader(idatRanges: ReadonlyArray<{ start: number; end: numb
   return null;
 }
 
+function readUint16BE(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset] << 8) | bytes[offset + 1]) >>> 0;
+}
+
 function parseAndValidatePngInternal(
   dataUrl: unknown,
   expectedWidth: unknown,
@@ -402,6 +406,13 @@ function parseAndValidatePngInternal(
   let closedIdatSequence = false;
   let seenIend = false;
   let seenPlte = false;
+  let plteEntryCount = 0;
+  let seenSrgb = false;
+  let seenGama = false;
+  let seenChrm = false;
+  let seenPhys = false;
+  let seenBkgd = false;
+  let seenTrns = false;
   const idatRanges: Array<{ start: number; end: number }> = [];
 
   while (offset < bytes.length) {
@@ -476,10 +487,123 @@ function parseAndValidatePngInternal(
     } else if (chunkType === 'IHDR') {
       return { ok: false, reason: 'Decoded PNG contains a duplicate IHDR chunk.' };
     } else if (chunkType === 'PLTE') {
-      if (seenIdat || seenPlte || chunkLen === 0 || chunkLen % 3 !== 0 || chunkLen > 768) {
-        return { ok: false, reason: 'Decoded PNG contains an invalid PLTE chunk.' };
+      if (colorType === 0 || colorType === 4) {
+        return { ok: false, reason: 'Decoded PNG PLTE chunk is prohibited for grayscale color types.' };
       }
+      if (seenIdat || seenPlte || seenBkgd || seenTrns) {
+        return { ok: false, reason: 'Decoded PNG PLTE chunk is duplicated or out of order.' };
+      }
+      if (chunkLen === 0 || chunkLen % 3 !== 0 || chunkLen > 768) {
+        return { ok: false, reason: 'Decoded PNG contains an invalid PLTE chunk length.' };
+      }
+      const entries = chunkLen / 3;
+      if (colorType === 3 && entries > (1 << bitDepth)) {
+        return {
+          ok: false,
+          reason: 'Decoded PNG PLTE entry count exceeds indexed color bit depth limit.',
+        };
+      }
+      plteEntryCount = entries;
       seenPlte = true;
+    } else if (chunkType === 'sRGB') {
+      if (seenIdat || seenPlte || seenSrgb) {
+        return { ok: false, reason: 'Decoded PNG sRGB chunk is duplicated or out of order.' };
+      }
+      if (chunkLen !== 1 || bytes[dataStart] > 3) {
+        return { ok: false, reason: 'Decoded PNG sRGB chunk has invalid length or rendering intent.' };
+      }
+      seenSrgb = true;
+    } else if (chunkType === 'gAMA') {
+      if (seenIdat || seenPlte || seenGama) {
+        return { ok: false, reason: 'Decoded PNG gAMA chunk is duplicated or out of order.' };
+      }
+      if (chunkLen !== 4) {
+        return { ok: false, reason: 'Decoded PNG gAMA chunk must be exactly 4 bytes.' };
+      }
+      const gamma = readUint32BE(bytes, dataStart);
+      if (gamma === 0 || gamma > 2_147_483_647) {
+        return { ok: false, reason: 'Decoded PNG gAMA value is out of valid range.' };
+      }
+      seenGama = true;
+    } else if (chunkType === 'cHRM') {
+      if (seenIdat || seenPlte || seenChrm) {
+        return { ok: false, reason: 'Decoded PNG cHRM chunk is duplicated or out of order.' };
+      }
+      if (chunkLen !== 32) {
+        return { ok: false, reason: 'Decoded PNG cHRM chunk must be exactly 32 bytes.' };
+      }
+      for (let i = 0; i < 8; i++) {
+        const val = readUint32BE(bytes, dataStart + i * 4);
+        if (val === 0 || val > 100_000) {
+          return { ok: false, reason: 'Decoded PNG cHRM chromaticity value is out of valid range.' };
+        }
+      }
+      seenChrm = true;
+    } else if (chunkType === 'pHYs') {
+      if (seenIdat || seenPhys) {
+        return { ok: false, reason: 'Decoded PNG pHYs chunk is duplicated or out of order.' };
+      }
+      if (chunkLen !== 9) {
+        return { ok: false, reason: 'Decoded PNG pHYs chunk must be exactly 9 bytes.' };
+      }
+      const ppuX = readUint32BE(bytes, dataStart);
+      const ppuY = readUint32BE(bytes, dataStart + 4);
+      const unit = bytes[dataStart + 8];
+      if (ppuX === 0 || ppuY === 0 || ppuX > 2_147_483_647 || ppuY > 2_147_483_647 || (unit !== 0 && unit !== 1)) {
+        return { ok: false, reason: 'Decoded PNG pHYs chunk contains invalid pixel dimension values.' };
+      }
+      seenPhys = true;
+    } else if (chunkType === 'bKGD') {
+      if (seenIdat || seenBkgd) {
+        return { ok: false, reason: 'Decoded PNG bKGD chunk is duplicated or out of order.' };
+      }
+      const maxSample = (1 << bitDepth) - 1;
+      if (colorType === 3) {
+        if (!seenPlte || chunkLen !== 1 || bytes[dataStart] >= plteEntryCount) {
+          return { ok: false, reason: 'Decoded PNG indexed bKGD chunk is invalid or precedes PLTE.' };
+        }
+      } else if (colorType === 0 || colorType === 4) {
+        if (chunkLen !== 2 || readUint16BE(bytes, dataStart) > maxSample) {
+          return { ok: false, reason: 'Decoded PNG grayscale bKGD chunk is invalid.' };
+        }
+      } else if (colorType === 2 || colorType === 6) {
+        if (
+          chunkLen !== 6 ||
+          readUint16BE(bytes, dataStart) > maxSample ||
+          readUint16BE(bytes, dataStart + 2) > maxSample ||
+          readUint16BE(bytes, dataStart + 4) > maxSample
+        ) {
+          return { ok: false, reason: 'Decoded PNG RGB bKGD chunk is invalid.' };
+        }
+      }
+      seenBkgd = true;
+    } else if (chunkType === 'tRNS') {
+      if (seenIdat || seenTrns) {
+        return { ok: false, reason: 'Decoded PNG tRNS chunk is duplicated or out of order.' };
+      }
+      if (colorType === 4 || colorType === 6) {
+        return { ok: false, reason: 'Decoded PNG tRNS chunk is prohibited for alpha color types.' };
+      }
+      const maxSample = (1 << bitDepth) - 1;
+      if (colorType === 0) {
+        if (chunkLen !== 2 || readUint16BE(bytes, dataStart) > maxSample) {
+          return { ok: false, reason: 'Decoded PNG grayscale tRNS chunk is invalid.' };
+        }
+      } else if (colorType === 2) {
+        if (
+          chunkLen !== 6 ||
+          readUint16BE(bytes, dataStart) > maxSample ||
+          readUint16BE(bytes, dataStart + 2) > maxSample ||
+          readUint16BE(bytes, dataStart + 4) > maxSample
+        ) {
+          return { ok: false, reason: 'Decoded PNG RGB tRNS chunk is invalid.' };
+        }
+      } else if (colorType === 3) {
+        if (!seenPlte || chunkLen === 0 || chunkLen > plteEntryCount) {
+          return { ok: false, reason: 'Decoded PNG indexed tRNS chunk is invalid or exceeds PLTE.' };
+        }
+      }
+      seenTrns = true;
     } else if (chunkType === 'IDAT') {
       if (closedIdatSequence) {
         return { ok: false, reason: 'Decoded PNG IDAT chunks must be contiguous.' };
