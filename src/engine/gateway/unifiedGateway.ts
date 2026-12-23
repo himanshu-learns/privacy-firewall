@@ -51,6 +51,7 @@ import type {
   UnifiedObservationResult,
   VisualAdapterResponse,
   VisualEngineAdapter,
+  WorkerResetOutcome,
 } from './types';
 
 export const DEFAULT_GATEWAY_TIMEOUT_MS = 45_000;
@@ -590,7 +591,74 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
   // Maps each active run AbortSignal to the exact OCR worker epoch it started on,
   // preventing a late/cancelled run from terminating a newer session's worker or double-bumping epoch.
   const signalToEpoch = new WeakMap<AbortSignal, number>();
+  const signalToSlotSignal = new WeakMap<AbortSignal, AbortSignal>();
+  // Tracks coalesced reset outcome & in-flight promise per AbortSignal (R4.1-AUD-01) so
+  // `forwardAbort` firing before `triggerWorkerReset()` never loses the real reset outcome.
+  const signalResetState = new WeakMap<AbortSignal, WorkerResetOutcome>();
+  const signalResetPromise = new WeakMap<AbortSignal, Promise<boolean>>();
   let cachedHasActiveOcrWorker: ((expectedEpoch?: number) => boolean) | null = null;
+  let cachedWasResetTriggeredForSignal: ((signal: AbortSignal) => boolean) | null = null;
+
+  const didOwnSlotTriggerReset = (signal: AbortSignal | undefined): boolean => {
+    if (!signal || !cachedWasResetTriggeredForSignal) return false;
+    const slotSig = signalToSlotSignal.get(signal);
+    return slotSig ? cachedWasResetTriggeredForSignal(slotSig) : false;
+  };
+
+  const triggerCoalescedReset = (
+    signal: AbortSignal | undefined,
+    explicitEpoch: number | null,
+    terminateFn: (
+      expectedEpoch: number,
+      opts?: { timeoutMs?: number; markTimedOut?: boolean }
+    ) => Promise<boolean>
+  ): Promise<boolean> => {
+    if (signal) {
+      const existing = signalResetPromise.get(signal);
+      if (existing) return existing;
+    }
+
+    const epoch = explicitEpoch ?? (signal ? signalToEpoch.get(signal) ?? null : null);
+    if (epoch === null) {
+      const alreadyReset = didOwnSlotTriggerReset(signal);
+      if (signal) signalResetState.set(signal, alreadyReset ? 'triggered' : 'not_triggered');
+      return Promise.resolve(alreadyReset);
+    }
+
+    if (didOwnSlotTriggerReset(signal)) {
+      if (signal) signalResetState.set(signal, 'triggered');
+      const resolved = Promise.resolve(true);
+      if (signal) signalResetPromise.set(signal, resolved);
+      return resolved;
+    }
+
+    if (signal) {
+      signalResetState.set(signal, 'indeterminate');
+    }
+
+    const resetPromise = Promise.resolve()
+      .then(() => terminateFn(epoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS }))
+      .then(
+        (triggered) => {
+          const effectiveTriggered = triggered || didOwnSlotTriggerReset(signal);
+          if (signal) {
+            signalResetState.set(signal, effectiveTriggered ? 'triggered' : 'not_triggered');
+          }
+          return effectiveTriggered;
+        },
+        () => {
+          if (signal) {
+            signalResetState.set(signal, didOwnSlotTriggerReset(signal) ? 'triggered' : 'indeterminate');
+          }
+          return didOwnSlotTriggerReset(signal);
+        }
+      );
+
+    if (signal) {
+      signalResetPromise.set(signal, resetPromise);
+    }
+    return resetPromise;
+  };
 
   return {
     async process(
@@ -609,15 +677,20 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         getOcrWorkerEpoch,
         terminateOcrWorkerIfEpoch,
         hasActiveOcrWorkerOrInit,
+        wasWorkerResetTriggeredForSignal,
       } = await import('../privacyEngine');
       cachedHasActiveOcrWorker = hasActiveOcrWorkerOrInit;
+      cachedWasResetTriggeredForSignal = wasWorkerResetTriggeredForSignal;
 
       let slotEpoch: number | null = null;
 
       return enqueueOcrWorkWithControl(
         async (slotSignal) => {
           slotEpoch = getOcrWorkerEpoch();
-          if (context.signal) signalToEpoch.set(context.signal, slotEpoch);
+          if (context.signal) {
+            signalToEpoch.set(context.signal, slotEpoch);
+            signalToSlotSignal.set(context.signal, slotSignal);
+          }
           try {
             const out = await processScreenshotLocally(
               screenshot,
@@ -673,7 +746,7 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
           resetTimeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS,
           onResetWorker: async () => {
             if (slotEpoch === null) return;
-            await terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS });
+            await triggerCoalescedReset(context.signal, slotEpoch, terminateOcrWorkerIfEpoch);
           },
         }
       );
@@ -689,15 +762,20 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         getOcrWorkerEpoch,
         terminateOcrWorkerIfEpoch,
         hasActiveOcrWorkerOrInit,
+        wasWorkerResetTriggeredForSignal,
       } = await import('../privacyEngine');
       cachedHasActiveOcrWorker = hasActiveOcrWorkerOrInit;
+      cachedWasResetTriggeredForSignal = wasWorkerResetTriggeredForSignal;
 
       let slotEpoch: number | null = null;
 
       return enqueueOcrWorkWithControl(
         async (slotSignal) => {
           slotEpoch = getOcrWorkerEpoch();
-          if (signal) signalToEpoch.set(signal, slotEpoch);
+          if (signal) {
+            signalToEpoch.set(signal, slotEpoch);
+            signalToSlotSignal.set(signal, slotSignal);
+          }
           try {
             const canvas = await decodeDataUrlToCanvas(
               sanitizedImage.dataUrl,
@@ -716,7 +794,7 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
           resetTimeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS,
           onResetWorker: async () => {
             if (slotEpoch === null) return;
-            await terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS });
+            await triggerCoalescedReset(signal, slotEpoch, terminateOcrWorkerIfEpoch);
           },
         }
       );
@@ -728,15 +806,20 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         getOcrWorkerEpoch,
         terminateOcrWorkerIfEpoch,
         hasActiveOcrWorkerOrInit,
+        wasWorkerResetTriggeredForSignal,
       } = await import('../privacyEngine');
       cachedHasActiveOcrWorker = hasActiveOcrWorkerOrInit;
+      cachedWasResetTriggeredForSignal = wasWorkerResetTriggeredForSignal;
 
       let slotEpoch: number | null = null;
 
       return enqueueOcrWorkWithControl(
         async (slotSignal) => {
           slotEpoch = getOcrWorkerEpoch();
-          if (signal) signalToEpoch.set(signal, slotEpoch);
+          if (signal) {
+            signalToEpoch.set(signal, slotEpoch);
+            signalToSlotSignal.set(signal, slotSignal);
+          }
           try {
             const canvas = buildHealthCheckCanvas();
             const healthOcr = await runLocalOcr(canvas, undefined, { signal: slotSignal });
@@ -760,7 +843,7 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
           resetTimeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS,
           onResetWorker: async () => {
             if (slotEpoch === null) return;
-            await terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS });
+            await triggerCoalescedReset(signal, slotEpoch, terminateOcrWorkerIfEpoch);
           },
         }
       );
@@ -775,12 +858,24 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
       return true;
     },
 
+    getResetOutcomeForSignal(signal: AbortSignal): WorkerResetOutcome | undefined {
+      if (didOwnSlotTriggerReset(signal)) {
+        return 'triggered';
+      }
+      return signalResetState.get(signal);
+    },
+
     async resetWorkerForSignal(signal: AbortSignal): Promise<boolean> {
+      const existing = signalResetPromise.get(signal);
+      if (existing) return await existing;
       const epoch = signalToEpoch.get(signal);
-      if (epoch === undefined) return false;
+      if (epoch === undefined) {
+        signalResetState.set(signal, 'not_triggered');
+        return false;
+      }
       signalToEpoch.delete(signal);
       const { terminateOcrWorkerIfEpoch } = await import('../privacyEngine');
-      return await terminateOcrWorkerIfEpoch(epoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS });
+      return await triggerCoalescedReset(signal, epoch, terminateOcrWorkerIfEpoch);
     },
 
     async resetWorker(): Promise<boolean> {
@@ -1410,7 +1505,7 @@ function raceWithTimeoutAndAbort<T>(
 function classifyControlError(
   err: unknown,
   fallbackChannel: SafeErrorMetadata['channel'],
-  workerResetTriggered: boolean
+  workerResetOutcome: WorkerResetOutcome
 ): SafeErrorMetadata {
   const msg = err instanceof Error ? err.message : '';
   if (msg.startsWith('POLICY_FINGERPRINT_MISMATCH:')) {
@@ -1421,9 +1516,12 @@ function classifyControlError(
     };
   }
   if (msg.startsWith('PROCESSING_TIMEOUT:')) {
-    const suffix = workerResetTriggered
-      ? 'Observation timed out; session generation invalidated and OCR worker reset triggered.'
-      : 'Observation timed out; session generation invalidated. Underlying non-abortable task cannot commit results.';
+    const suffix =
+      workerResetOutcome === 'triggered'
+        ? 'Observation timed out; session generation invalidated and OCR worker reset triggered.'
+        : workerResetOutcome === 'indeterminate'
+          ? 'Observation timed out; session generation invalidated. OCR worker reset was initiated or its final outcome is indeterminate.'
+          : 'Observation timed out; session generation invalidated. Underlying non-abortable task cannot commit results.';
     return {
       code: 'PROCESSING_TIMEOUT',
       channel: 'gateway',
@@ -1431,9 +1529,12 @@ function classifyControlError(
     };
   }
   if (msg.startsWith('PROCESSING_CANCELLED:')) {
-    const suffix = workerResetTriggered
-      ? 'Observation cancelled; session generation invalidated and OCR worker reset triggered.'
-      : 'Observation cancelled; session generation invalidated. Underlying non-abortable task cannot commit results.';
+    const suffix =
+      workerResetOutcome === 'triggered'
+        ? 'Observation cancelled; session generation invalidated and OCR worker reset triggered.'
+        : workerResetOutcome === 'indeterminate'
+          ? 'Observation cancelled; session generation invalidated. OCR worker reset was initiated or its final outcome is indeterminate.'
+          : 'Observation cancelled; session generation invalidated. Underlying non-abortable task cannot commit results.';
     return {
       code: 'PROCESSING_CANCELLED',
       channel: 'gateway',
@@ -1490,30 +1591,55 @@ export async function processUnifiedObservation(
 
   const generationId = registry.startGeneration(safeSessionId);
   const runController = new AbortController();
-  let workerResetTriggered = false;
+  let workerResetOutcome: WorkerResetOutcome = 'not_triggered';
 
-  const triggerWorkerReset = async (): Promise<boolean> => {
-    const settleResetResult = async (result: Promise<boolean | void> | boolean | void): Promise<boolean> => {
-      if (typeof result === 'boolean') return result;
-      if (result === undefined || result === null) return true;
+  const triggerWorkerReset = async (): Promise<WorkerResetOutcome> => {
+    const settleResetResult = async (
+      result: Promise<boolean | void> | boolean | void
+    ): Promise<WorkerResetOutcome> => {
+      if (typeof result === 'boolean') return result ? 'triggered' : 'not_triggered';
+      if (result === undefined || result === null) return 'triggered';
       if (typeof (result as Promise<boolean | void>).then === 'function') {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           return await Promise.race([
             (result as Promise<boolean | void>).then(
-              (val) => val !== false,
-              () => false
+              (val): WorkerResetOutcome => (val !== false ? 'triggered' : 'not_triggered'),
+              (): WorkerResetOutcome => 'indeterminate'
             ),
-            new Promise<boolean>((resolve) => {
-              timer = setTimeout(() => resolve(true), 25);
+            new Promise<WorkerResetOutcome>((resolve) => {
+              // R4.1-AUD-04: Never report a still-settling/hung reset as confirmed triggered.
+              timer = setTimeout(() => resolve('indeterminate'), 25);
             }),
           ]);
         } finally {
           if (timer !== undefined) clearTimeout(timer);
         }
       }
-      return true;
+      return 'indeterminate';
     };
+
+    if (typeof visualAdapter.getResetOutcomeForSignal === 'function') {
+      try {
+        const recorded = visualAdapter.getResetOutcomeForSignal(runController.signal);
+        if (recorded === 'triggered' || recorded === 'not_triggered') {
+          workerResetOutcome = recorded;
+          return recorded;
+        }
+        if (recorded === 'indeterminate' && typeof visualAdapter.resetWorkerForSignal === 'function') {
+          const settled = await settleResetResult(visualAdapter.resetWorkerForSignal(runController.signal));
+          workerResetOutcome = settled;
+          return settled;
+        }
+        if (recorded === 'indeterminate') {
+          workerResetOutcome = 'indeterminate';
+          return 'indeterminate';
+        }
+      } catch {
+        workerResetOutcome = 'indeterminate';
+        return 'indeterminate';
+      }
+    }
 
     if (typeof visualAdapter.resetWorkerForSignal === 'function') {
       if (typeof visualAdapter.hasActiveWorkerForSignal === 'function') {
@@ -1521,37 +1647,37 @@ export async function processUnifiedObservation(
         try {
           hasActive = visualAdapter.hasActiveWorkerForSignal(runController.signal) === true;
         } catch {
-          workerResetTriggered = false;
-          return false;
+          workerResetOutcome = 'not_triggered';
+          return 'not_triggered';
         }
         if (!hasActive) {
-          workerResetTriggered = false;
-          return false;
+          workerResetOutcome = 'not_triggered';
+          return 'not_triggered';
         }
       }
       try {
         const result = visualAdapter.resetWorkerForSignal(runController.signal);
-        const triggered = await settleResetResult(result);
-        workerResetTriggered = triggered;
-        return triggered;
+        const outcome = await settleResetResult(result);
+        workerResetOutcome = outcome;
+        return outcome;
       } catch {
-        workerResetTriggered = false;
-        return false;
+        workerResetOutcome = 'not_triggered';
+        return 'not_triggered';
       }
     }
     if (typeof visualAdapter.resetWorker === 'function') {
       try {
         const result = visualAdapter.resetWorker();
-        const triggered = await settleResetResult(result);
-        workerResetTriggered = triggered;
-        return triggered;
+        const outcome = await settleResetResult(result);
+        workerResetOutcome = outcome;
+        return outcome;
       } catch {
-        workerResetTriggered = false;
-        return false;
+        workerResetOutcome = 'not_triggered';
+        return 'not_triggered';
       }
     }
-    workerResetTriggered = false;
-    return false;
+    workerResetOutcome = 'not_triggered';
+    return 'not_triggered';
   };
 
   try {
@@ -1625,7 +1751,7 @@ export async function processUnifiedObservation(
     } catch (err) {
       registry.invalidateSessionIfCurrent(safeSessionId, generationId);
       await triggerWorkerReset();
-      const errMeta = classifyControlError(err, 'gateway', workerResetTriggered);
+      const errMeta = classifyControlError(err, 'gateway', workerResetOutcome);
       onProgress?.({ stage: 'blocked', label: errMeta.message });
       return buildBlocked({
         sessionId: safeSessionId,
@@ -1662,7 +1788,7 @@ export async function processUnifiedObservation(
     const [visualSettled, a11ySettled] = bothSettled;
 
     if (visualSettled.status === 'rejected') {
-      const errMeta = classifyControlError(visualSettled.reason, 'visual', workerResetTriggered);
+      const errMeta = classifyControlError(visualSettled.reason, 'visual', workerResetOutcome);
       if (errMeta.code === 'PROCESSING_TIMEOUT' || errMeta.code === 'PROCESSING_CANCELLED') {
         registry.invalidateSessionIfCurrent(safeSessionId, generationId);
       }
@@ -1680,7 +1806,7 @@ export async function processUnifiedObservation(
     }
 
     if (a11ySettled.status === 'rejected') {
-      const errMeta = classifyControlError(a11ySettled.reason, 'accessibility', workerResetTriggered);
+      const errMeta = classifyControlError(a11ySettled.reason, 'accessibility', workerResetOutcome);
       if (errMeta.code === 'PROCESSING_TIMEOUT' || errMeta.code === 'PROCESSING_CANCELLED') {
         registry.invalidateSessionIfCurrent(safeSessionId, generationId);
       }
@@ -2004,7 +2130,7 @@ export async function processUnifiedObservation(
         registry.invalidateSessionIfCurrent(safeSessionId, generationId);
         await triggerWorkerReset();
       }
-      const classified = classifyControlError(err, 'visual', workerResetTriggered);
+      const classified = classifyControlError(err, 'visual', workerResetOutcome);
       return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
@@ -2121,7 +2247,7 @@ export async function processUnifiedObservation(
         // R4-6 / F-06: Trigger worker reset BEFORE classifying so message accurately reflects reset state.
         await triggerWorkerReset();
       }
-      const classified = classifyControlError(err, 'residual_ocr', workerResetTriggered);
+      const classified = classifyControlError(err, 'residual_ocr', workerResetOutcome);
       return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
@@ -2191,7 +2317,7 @@ export async function processUnifiedObservation(
         // R4-6 / F-06: Trigger worker reset BEFORE classifying so message accurately reflects reset state.
         await triggerWorkerReset();
       }
-      const classified = classifyControlError(err, 'residual_ocr', workerResetTriggered);
+      const classified = classifyControlError(err, 'residual_ocr', workerResetOutcome);
       return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
@@ -2359,10 +2485,10 @@ export async function processUnifiedObservation(
     const msg = err instanceof Error ? err.message : '';
     if (msg.startsWith('PROCESSING_TIMEOUT:') || msg.startsWith('PROCESSING_CANCELLED:')) {
       registry.invalidateSessionIfCurrent(safeSessionId, generationId);
-      // R4-6 / F-06: Trigger worker reset BEFORE classifying so message accurately reflects reset state.
-      triggerWorkerReset();
+      // R4-6 / F-06 + R4.1-AUD-05: Await worker reset BEFORE classifying without masking err.
+      await triggerWorkerReset();
     }
-    const errorMeta = classifyControlError(err, 'gateway', workerResetTriggered);
+    const errorMeta = classifyControlError(err, 'gateway', workerResetOutcome);
     onProgress?.({ stage: 'blocked', label: errorMeta.message });
     return buildBlocked({
       sessionId: safeSessionId,

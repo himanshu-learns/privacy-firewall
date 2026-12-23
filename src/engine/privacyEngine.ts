@@ -194,6 +194,8 @@ let workerEpoch = 0;
 let workerState: OcrWorkerState = 'idle';
 let quarantinedEpochCount = 0;
 const activeResetsByEpoch = new Map<number, Promise<void>>();
+const activeInitWaitersByEpoch = new Map<number, Set<symbol>>();
+const resetInitiatedForSignal = new WeakMap<AbortSignal, boolean>();
 const quarantinedEpochs = new Set<number>();
 let activeProgressCallback: ((update: OcrProgressUpdate) => void) | null = null;
 let activeProgressEpoch = -1;
@@ -226,6 +228,91 @@ async function awaitWithTimeout(
   }
 }
 
+/**
+ * Waits for a prior worker reset promise while strictly respecting the caller's
+ * AbortSignal and remaining timeout budget (R4.1-AUD-06). Cleans up both timer
+ * and abort listener on every exit path.
+ */
+export async function awaitResetWithSignalAndTimeout(
+  promise: Promise<void>,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<'completed' | 'timed_out' | 'cancelled'> {
+  if (signal?.aborted) return 'cancelled';
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return 'timed_out';
+
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | null = null;
+
+  const cleanup = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+      onAbort = null;
+    }
+  };
+
+  return await new Promise<'completed' | 'timed_out' | 'cancelled'>((resolve) => {
+    const finish = (outcome: 'completed' | 'timed_out' | 'cancelled') => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+
+    onAbort = () => finish('cancelled');
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    timer = setTimeout(() => finish('timed_out'), timeoutMs);
+
+    promise.then(
+      () => finish('completed'),
+      () => finish('completed')
+    );
+  });
+}
+
+/**
+ * Pure, testable shared-initialization waiter coordinator (R4.1-AUD-09).
+ * Prevents one caller's cancellation/timeout from terminating a shared worker
+ * initialization while another caller is still actively waiting on it.
+ * Calls `onLastWaiterExited` only when the waiter set becomes empty.
+ */
+export async function awaitSharedInitWithWaiterTracking<W>(
+  waiters: Set<symbol>,
+  initPromise: Promise<W>,
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    onLastWaiterExited: (reason: 'cancelled' | 'timed_out') => void;
+    disposeLateWorker?: (worker: W) => void | Promise<void>;
+  }
+): Promise<W> {
+  const token = Symbol('ocr-init-waiter');
+  waiters.add(token);
+  try {
+    return await initializeOcrWorkerWithControl(() => initPromise, {
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+      onCancelOrTimeout: (reason) => {
+        waiters.delete(token);
+        if (waiters.size === 0) {
+          options.onLastWaiterExited(reason);
+        }
+      },
+      disposeLateWorker: options.disposeLateWorker,
+    });
+  } finally {
+    waiters.delete(token);
+  }
+}
+
 export function hasActiveOcrWorkerOrInit(expectedEpoch?: number): boolean {
   if (expectedEpoch !== undefined && expectedEpoch !== workerEpoch) {
     return false;
@@ -238,7 +325,13 @@ async function getLocalOcrWorker(
   options?: { signal?: AbortSignal; initTimeoutMs?: number }
 ): Promise<Worker> {
   const signal = options?.signal;
-  const initTimeoutMs = options?.initTimeoutMs ?? DEFAULT_OCR_INIT_TIMEOUT_MS;
+  const rawInitTimeout = options?.initTimeoutMs ?? DEFAULT_OCR_INIT_TIMEOUT_MS;
+  const initTimeoutMs =
+    typeof rawInitTimeout === 'number' && Number.isFinite(rawInitTimeout) && rawInitTimeout > 0
+      ? rawInitTimeout
+      : DEFAULT_OCR_INIT_TIMEOUT_MS;
+  const initStartMs = Date.now();
+  const getRemainingInitMs = () => Math.max(0, initTimeoutMs - (Date.now() - initStartMs));
 
   if (signal?.aborted) {
     throw new Error('PROCESSING_CANCELLED: OCR worker initialization cancelled before start.');
@@ -248,14 +341,34 @@ async function getLocalOcrWorker(
   }
   const priorReset = activeResetsByEpoch.get(expectedEpoch - 1);
   if (priorReset) {
-    await awaitWithTimeout(priorReset, DEFAULT_OCR_RESET_TIMEOUT_MS);
-    if (signal?.aborted) {
+    const remainingBeforeReset = getRemainingInitMs();
+    if (remainingBeforeReset <= 0) {
+      throw new Error(
+        `PROCESSING_TIMEOUT: OCR worker initialization timed out (${initTimeoutMs} ms) before prior reset completed.`
+      );
+    }
+    const waitBudget = Math.min(DEFAULT_OCR_RESET_TIMEOUT_MS, remainingBeforeReset);
+    const resetWaitOutcome = await awaitResetWithSignalAndTimeout(priorReset, waitBudget, signal);
+    if (resetWaitOutcome === 'cancelled' || signal?.aborted) {
       throw new Error('PROCESSING_CANCELLED: OCR worker initialization cancelled while waiting for prior termination.');
+    }
+    if (resetWaitOutcome === 'timed_out') {
+      throw new Error(
+        `PROCESSING_TIMEOUT: OCR worker initialization timed out (${initTimeoutMs} ms) while waiting for prior termination.`
+      );
     }
     if (expectedEpoch !== workerEpoch || quarantinedEpochs.has(expectedEpoch)) {
       throw new Error('PROCESSING_CANCELLED: OCR worker was reset while waiting for prior termination.');
     }
   }
+
+  const remainingAfterReset = getRemainingInitMs();
+  if (remainingAfterReset <= 0) {
+    throw new Error(
+      `PROCESSING_TIMEOUT: OCR worker initialization timed out (${initTimeoutMs} ms).`
+    );
+  }
+
   if (!sharedWorkerPromise) {
     const createEpoch = workerEpoch;
     workerState = 'initializing';
@@ -295,6 +408,7 @@ async function getLocalOcrWorker(
         if (createEpoch === workerEpoch) {
           sharedWorkerPromise = null;
           currentWorkerInstance = null;
+          activeInitWaitersByEpoch.delete(createEpoch);
           if (!quarantinedEpochs.has(createEpoch)) {
             workerState = 'idle';
           }
@@ -304,17 +418,26 @@ async function getLocalOcrWorker(
     sharedWorkerPromise = promise;
   }
 
+  const initEpoch = expectedEpoch;
+  let waiters = activeInitWaitersByEpoch.get(initEpoch);
+  if (!waiters) {
+    waiters = new Set<symbol>();
+    activeInitWaitersByEpoch.set(initEpoch, waiters);
+  }
+
   const initPromise = sharedWorkerPromise;
-  const worker = await initializeOcrWorkerWithControl(() => initPromise, {
+  const worker = await awaitSharedInitWithWaiterTracking(waiters, initPromise, {
     signal,
-    timeoutMs: initTimeoutMs,
-    onCancelOrTimeout: (reason) => {
-      void terminateOcrWorkerIfEpoch(expectedEpoch, {
+    timeoutMs: getRemainingInitMs(),
+    onLastWaiterExited: (reason) => {
+      activeInitWaitersByEpoch.delete(initEpoch);
+      void terminateOcrWorkerIfEpoch(initEpoch, {
         markTimedOut: reason === 'timed_out',
+        triggerSignal: signal,
       }).catch(() => undefined);
     },
     disposeLateWorker: (lateWorker) => {
-      if (expectedEpoch !== workerEpoch || quarantinedEpochs.has(expectedEpoch)) {
+      if (initEpoch !== workerEpoch || quarantinedEpochs.has(initEpoch)) {
         return lateWorker.terminate().then(
           () => undefined,
           () => undefined
@@ -324,7 +447,7 @@ async function getLocalOcrWorker(
     },
   });
 
-  if (expectedEpoch !== workerEpoch || quarantinedEpochs.has(expectedEpoch)) {
+  if (initEpoch !== workerEpoch || quarantinedEpochs.has(initEpoch)) {
     throw new Error('PROCESSING_CANCELLED: OCR worker was reset while waiting for initialization.');
   }
   return worker;
@@ -334,9 +457,13 @@ export function getOcrWorkerEpoch(): number {
   return workerEpoch;
 }
 
+export function wasWorkerResetTriggeredForSignal(signal: AbortSignal): boolean {
+  return resetInitiatedForSignal.get(signal) === true;
+}
+
 export async function terminateOcrWorkerIfEpoch(
   expectedEpoch: number,
-  options?: { timeoutMs?: number; markTimedOut?: boolean }
+  options?: { timeoutMs?: number; markTimedOut?: boolean; triggerSignal?: AbortSignal }
 ): Promise<boolean> {
   if (expectedEpoch !== workerEpoch) {
     // Wait for the in-flight reset of this exact epoch (bounded) without overwriting other epochs.
@@ -348,6 +475,9 @@ export async function terminateOcrWorkerIfEpoch(
     return false;
   }
   const hadActiveWorker = currentWorkerInstance !== null || sharedWorkerPromise !== null;
+  if (hadActiveWorker && options?.triggerSignal) {
+    resetInitiatedForSignal.set(options.triggerSignal, true);
+  }
   await terminateOcrWorker(options);
   return hadActiveWorker;
 }
@@ -368,6 +498,7 @@ export async function terminateOcrWorker(options?: {
   const timeoutMs = options?.timeoutMs ?? DEFAULT_OCR_RESET_TIMEOUT_MS;
   const closingEpoch = workerEpoch;
   workerEpoch += 1;
+  activeInitWaitersByEpoch.delete(closingEpoch);
   const workerToTerminate = currentWorkerInstance;
   const pendingPromise = sharedWorkerPromise;
   currentWorkerInstance = null;
@@ -592,7 +723,7 @@ export async function runLocalOcr(
           onAbort = () => {
             if (settled) return;
             settled = true;
-            void terminateOcrWorkerIfEpoch(runEpoch);
+            void terminateOcrWorkerIfEpoch(runEpoch, { triggerSignal: signal });
             reject(new Error('PROCESSING_CANCELLED: OCR worker terminated due to cancellation.'));
           };
           if (signal.aborted) {

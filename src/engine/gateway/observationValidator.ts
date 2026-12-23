@@ -46,8 +46,28 @@ const SENSITIVE_KEYWORD_REGEX =
 const ALWAYS_SECRET_CONCAT_REGEX =
   /(password|passwd|apikey|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|private[-_]?key|client[-_]?secret)/i;
 
-const SENSITIVE_SIBLING_SEGMENT_REGEX =
-  /^(?:pass|passwd|pwd|key|tok|token|auth|cred|creds|credential|val|value|secret|bearer|otp|pin|cvv|ssn)\d*$/i;
+const PLAUSIBLE_YEAR_SEGMENT_REGEX = /^(?:19\d{2}|20\d{2})$/;
+
+const SENSITIVE_SIBLING_TOKEN_REGEX =
+  /^(?:pass(?:wd|word|phrase)?|pwd|key|tok(?:en)?|auth|cred(?:s|ential)?|val(?:ue)?|secret|bearer|otp|pin|cvv|ssn)\d*$/i;
+
+const COMPOUND_SENSITIVE_TOKEN_REGEX =
+  /(?:pass(?:word|wd|phrase)|^(?:my|user|admin|session|login|card|csrf|app|api|auth|cred|client|server|priv|private|pub|public|tmp|temp|dev|prod|test|old|new|raw|enc|sec|sub|alt|bak|backup)(?:pass|passwd|pwd|key|tok|token|auth|cred|creds|val|value|otp|pin|cvv|ssn)\d*$|(?:key|token|tok|pass|pwd|cred|auth|otp|pin|cvv|ssn)(?:val|value|key|tok|token|pass|pwd|auth|cred|otp|pin|cvv|ssn)\d*$)/i;
+
+const DIGIT_ADJACENT_SENSITIVE_TOKEN_REGEX =
+  /^(?:token|tok|passwd|password|passphrase|pwd|pass|otp|cvv|ssn|pin|apikey|bearer|secret|key|credential|creds)$/i;
+
+const BENIGN_EXEMPT_WORDS: ReadonlySet<string> = new Set([
+  'secretary',
+  'secretariat',
+  'cupbearer',
+]);
+
+function isSensitiveCompanionToken(token: string): boolean {
+  const lower = token.toLowerCase();
+  if (BENIGN_EXEMPT_WORDS.has(lower)) return false;
+  return SENSITIVE_SIBLING_TOKEN_REGEX.test(lower) || COMPOUND_SENSITIVE_TOKEN_REGEX.test(lower);
+}
 
 function splitCamelTokens(segment: string): string[] {
   return segment
@@ -60,58 +80,102 @@ function splitCamelTokens(segment: string): string[] {
 }
 
 /**
- * Token- and segment-aware check for concatenated credential keywords (R4.1-03 / R4-AUD-03).
+ * Token- and segment-aware check for concatenated credential keywords (R4.1-03 / R4.2).
  *
  * Security design:
  * - A benign word (`secretary`, `secretariat`, `cupbearer`) NEVER exempts the whole identifier;
  *   every delimiter-separated segment and camelCase token is inspected independently.
- * - Benign exemptions require exact word form (no trailing digits, no sensitive sibling segment,
- *   and no adjacent purely numeric suffix such as `secretariat-99`).
- * - Rejects `cupbearer-userbearer99`, `cupbearer-mybearer123`, `secretly1234`, `secretive-val-99`,
- *   `secreted-key-1`, `secretary-pass1`, `secretary99`, `secretariat-99`, `mySecret9911`,
- *   `userPassword1`, `apiKeyProdVal`, `bearerToken1`, and `privateKey1`.
- * - Preserves `secretary-notes-1`, `secretariat-doc-2`, `cupbearer-id`, and `mySecretaryNotes`.
+ * - Benign exemptions require exact word form (no embedded digits, no sensitive sibling or
+ *   co-occurring camelCase/compound token such as `secretaryKey` or `cupbearer-authkey`,
+ *   no preceding pure-numeric segment such as `99-secretary`, and no adjacent numeric suffix
+ *   unless it is a plausible 4-digit year `^(?:19\d{2}|20\d{2})$` such as `secretary-2026`).
+ * - Rejects camelCase/concatenated credential+digit tokens across all segments such as
+ *   `userToken1`, `myToken99`, `sessionToken1`, `csrfToken1`, `sessionKey99`, `myPass123`,
+ *   `adminPwd1`, `userPin99`, `loginOtp1`, `cardCvv1`, `mySsn1`.
+ * - Preserves `secretary-notes-1`, `secretariat-doc-2`, `cupbearer-id`, `mySecretaryNotes`,
+ *   `office-secretary-roster`, `secretary-meeting-2026`, and `secretary-2026`.
  *
  * Known heuristic limitations:
- * - Short opaque identifiers (< 16 chars) without credential keywords or prefixes cannot be
- *   reliably distinguished from ordinary slugs; callers should always pass opaque non-sensitive IDs.
+ * - Short opaque identifiers (< 16 chars) or unusual lowercase concatenations without known
+ *   credential keywords/prefixes/case boundaries cannot be reliably distinguished from ordinary
+ *   slugs; callers should always pass opaque non-sensitive IDs (such as UUIDs).
  */
 function hasConcatenatedSecretKeyword(value: string): boolean {
   if (ALWAYS_SECRET_CONCAT_REGEX.test(value)) return true;
 
   const segments = value.split(/[-_.:]+/).filter(Boolean);
-  const hasSensitiveSibling = segments.some((seg) => SENSITIVE_SIBLING_SEGMENT_REGEX.test(seg));
+  const tokensPerSegment = segments.map((seg) => splitCamelTokens(seg).map((t) => t.toLowerCase()));
+  const hasSensitiveCompanionAnywhere = tokensPerSegment.some((tokens, segIdx) => {
+    if (tokens.some((t) => isSensitiveCompanionToken(t))) return true;
+    // Also inspect whole lowercased segment to defeat alternating-case evasion (e.g. `AuThKeY`).
+    return isSensitiveCompanionToken(segments[segIdx].toLowerCase());
+  });
 
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     const lowerSeg = seg.toLowerCase();
+    const tokens = tokensPerSegment[i];
+
+    // Check strong credential/PII tokens paired with digits in camelCase/concatenated segments
+    // (e.g. `userToken1`, `myToken99`, `sessionKey99`, `myPass123`, `adminPwd1`, `userPin99`,
+    // `loginOtp1`, `cardCvv1`, `mySsn1`) without flagging unrelated words (`compass123`, `monkey99`).
+    for (let t = 0; t < tokens.length; t++) {
+      const tok = tokens[t];
+      if (!DIGIT_ADJACENT_SENSITIVE_TOKEN_REGEX.test(tok)) continue;
+      const prevIsDigits = t > 0 && /^\d+$/.test(tokens[t - 1]);
+      const nextIsDigits = t + 1 < tokens.length && /^\d+$/.test(tokens[t + 1]);
+      const hasOtherAlphaToken = tokens.some((other, idx) => idx !== t && /[a-z]/.test(other));
+      const segHasDigit = /\d/.test(seg);
+      if (prevIsDigits || nextIsDigits || (hasOtherAlphaToken && segHasDigit)) {
+        return true;
+      }
+    }
 
     // Check `secret` independently in every segment.
     if (lowerSeg.includes('secret')) {
-      const tokens = splitCamelTokens(seg).map((t) => t.toLowerCase());
-      const hasSecretTokenOutsideBenign = tokens.some(
-        (t) => t.includes('secret') && t !== 'secretary' && t !== 'secretariat'
-      );
-      if (hasSecretTokenOutsideBenign) return true;
+      const exactBenignSeg = lowerSeg === 'secretary' || lowerSeg === 'secretariat';
+      if (!exactBenignSeg) {
+        const hasSecretTokenOutsideBenign = tokens.some(
+          (t) => t.includes('secret') && t !== 'secretary' && t !== 'secretariat'
+        );
+        if (hasSecretTokenOutsideBenign) return true;
 
-      // Benign `secretary` / `secretariat` token inside this segment:
-      // reject if accompanied by digits inside the same segment (e.g. `secretary99`),
-      // a directly adjacent numeric-only segment (e.g. `secretariat-99`),
-      // or a sensitive sibling segment (e.g. `secretary-pass1`).
+        // Handle alternating-case concatenated bypasses like `SeCrEtArYKeY` or `sEcReT123`.
+        const remainder = lowerSeg.replace(/secretariat|secretary/g, '');
+        if (remainder.includes('secret') || isSensitiveCompanionToken(remainder)) {
+          return true;
+        }
+      }
+
       const hasDigitInSeg = /\d/.test(seg);
-      const nextIsPureNumber = i + 1 < segments.length && /^\d+$/.test(segments[i + 1]);
-      if (hasDigitInSeg || nextIsPureNumber || hasSensitiveSibling) {
+      const prevIsPureNumber = i - 1 >= 0 && /^\d+$/.test(segments[i - 1]);
+      const nextSeg = i + 1 < segments.length ? segments[i + 1] : '';
+      const nextIsDisallowedNumber =
+        nextSeg !== '' && /^\d+$/.test(nextSeg) && !PLAUSIBLE_YEAR_SEGMENT_REGEX.test(nextSeg);
+      if (hasDigitInSeg || prevIsPureNumber || nextIsDisallowedNumber || hasSensitiveCompanionAnywhere) {
         return true;
       }
     }
 
     // Check `bearer` independently in every segment.
     if (lowerSeg.includes('bearer')) {
-      // Only the exact isolated English word `cupbearer` is exempted — never other segments.
       if (lowerSeg !== 'cupbearer') {
-        return true;
+        const hasBearerOutsideBenign = tokens.some(
+          (t) => t.includes('bearer') && t !== 'cupbearer'
+        );
+        if (hasBearerOutsideBenign) return true;
+        const remainder = lowerSeg.replace(/cupbearer/g, '');
+        if (remainder.includes('bearer') || isSensitiveCompanionToken(remainder)) {
+          return true;
+        }
       }
-      if (hasSensitiveSibling) {
+
+      const hasDigitInSeg = /\d/.test(seg);
+      const prevIsPureNumber = i - 1 >= 0 && /^\d+$/.test(segments[i - 1]);
+      const nextSeg = i + 1 < segments.length ? segments[i + 1] : '';
+      const nextIsDisallowedNumber =
+        nextSeg !== '' && /^\d+$/.test(nextSeg) && !PLAUSIBLE_YEAR_SEGMENT_REGEX.test(nextSeg);
+      if (hasDigitInSeg || prevIsPureNumber || nextIsDisallowedNumber || hasSensitiveCompanionAnywhere) {
         return true;
       }
     }

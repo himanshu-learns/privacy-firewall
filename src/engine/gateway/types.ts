@@ -197,6 +197,8 @@ export interface AccessibilityAdapterResponse {
   result: AccessibilityProcessingResult;
 }
 
+export type WorkerResetOutcome = 'triggered' | 'not_triggered' | 'indeterminate';
+
 /**
  * Injectable adapter for the Visual Privacy Engine (v0.1).
  * Keeps gateway orchestration pure and unit-testable without DOM/Canvas/Tesseract.
@@ -245,6 +247,13 @@ export interface VisualEngineAdapter {
    * an active worker/initialization for the given run AbortSignal (R4.1-05).
    */
   hasActiveWorkerForSignal?(signal: AbortSignal): boolean;
+
+  /**
+   * Optional synchronous check returning the coalesced reset outcome already
+   * recorded for the given run AbortSignal (R4.1-AUD-01), preventing a
+   * `forwardAbort` race from misreporting an active reset as not triggered.
+   */
+  getResetOutcomeForSignal?(signal: AbortSignal): WorkerResetOutcome | undefined;
 
   /**
    * Optional epoch-scoped reset hook keyed to the specific run AbortSignal so
