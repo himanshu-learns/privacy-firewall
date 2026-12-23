@@ -1,7 +1,7 @@
 /**
  * Strict, pure-TypeScript PNG data URI validator (browser & Node compatible).
  *
- * Security goals (R3 + R4):
+ * Security goals (R3 + R4 + R4.2):
  * - Accept ONLY canonical base64 PNG data URIs (`data:image/png;base64,...`).
  * - Reject HTTP/HTTPS/blob/file/javascript/SVG/JPEG/other schemes and whitespace.
  * - Validate canonical base64 encoding (including unused padding bits) and PNG magic signature
@@ -9,8 +9,11 @@
  * - Enforce bounded encoded byte, dimension, pixel, and decompressed scanline limits.
  * - Decode and verify PNG signature, chunk bounds, IEEE 802.3 CRC-32 per chunk,
  *   IHDR validity & exact dimension match, safe chunk allowlist (rejecting `tEXt`, `iTXt`,
- *   `zTXt`, `eXIf`, `tIME`, and unknown ancillary chunks), contiguous non-empty `IDAT` stream,
- *   RFC 1950 zlib header sanity, and a terminating zero-length `IEND` chunk with zero trailing bytes.
+ *   `zTXt`, `eXIf`, `tIME`, and unknown ancillary chunks), canonical privacy restriction
+ *   allowing `PLTE` only for indexed-color PNGs (`colorType === 3`), `cHRM` coordinate/sum/triangle
+ *   validity and `sRGB`/`gAMA`/`cHRM` consistency (W3C PNG Spec 3rd Ed 11.3.2.1 / 11.3.2.4),
+ *   contiguous non-empty `IDAT` stream, RFC 1950 zlib header sanity, and a terminating
+ *   zero-length `IEND` chunk with zero trailing bytes.
  * - Asynchronously decompress `IDAT` via native `DecompressionStream('deflate')` with a strict
  *   output cap equal to the exact expected PNG scanline byte length, verifying valid filter bytes (0..4)
  *   for both non-interlaced and Adam7 interlaced PNGs.
@@ -46,6 +49,11 @@ const SAMPLES_PER_PIXEL_BY_COLOR_TYPE: Readonly<Record<number, number>> = {
  * Explicitly allow only safe structural and color-management PNG chunks.
  * All text/metadata chunks (`tEXt`, `iTXt`, `zTXt`, `eXIf`, `tIME`, etc.) and any
  * unrecognized ancillary chunks are rejected to prevent hidden sensitive data leakage.
+ *
+ * Note on `PLTE`: Although optional `PLTE` chunks are syntactically legal on truecolor
+ * PNGs (`colorType` 2 and 6) per the PNG specification, sanitized outputs deliberately
+ * restrict `PLTE` to indexed-color PNGs (`colorType === 3`) as a canonical privacy policy
+ * so unused palettes cannot carry covert arbitrary bytes (R4.1-AUD-03).
  */
 const ALLOWED_PNG_CHUNK_TYPES: ReadonlySet<string> = new Set([
   'IHDR',
@@ -59,6 +67,15 @@ const ALLOWED_PNG_CHUNK_TYPES: ReadonlySet<string> = new Set([
   'IDAT',
   'IEND',
 ]);
+
+// Canonical sRGB chromaticity values (scaled by 100,000) per W3C PNG Spec 3rd Ed 11.3.2.1 / 11.3.2.4.
+const CANONICAL_SRGB_CHRM: readonly number[] = [
+  31270, 32900, // white point (x, y)
+  64000, 33000, // red (x, y)
+  30000, 60000, // green (x, y)
+  15000, 6000, // blue (x, y)
+];
+const CANONICAL_SRGB_GAMA = 45455;
 
 // Adam7 interlace pass parameters: [xStart, yStart, xStep, yStep]
 const ADAM7_PASSES: ReadonlyArray<readonly [number, number, number, number]> = [
@@ -211,8 +228,12 @@ export function isValidImageDimension(value: unknown): value is number {
 }
 
 /**
- * Fast synchronous check suitable for React render gating and export checks (R4-8 / F-08).
+ * Fast preliminary format guard only (NOT a full structural or privacy validator).
  * Validates PNG data URI prefix, canonical base64 length/padding bits, and the 8-byte PNG signature.
+ *
+ * Callers rendering or exporting untrusted PNG data URIs MUST also run
+ * `validateSanitizedPngDataUrl()` (structural/CRC/chunk policy) and, at gateway boundaries,
+ * `validateSanitizedPngDataUrlAsync()` (full bounded zlib decompression and filter verification).
  */
 export function isSafePngDataUriFormat(dataUrl: unknown): dataUrl is string {
   if (typeof dataUrl !== 'string') return false;
@@ -409,7 +430,9 @@ function parseAndValidatePngInternal(
   let plteEntryCount = 0;
   let seenSrgb = false;
   let seenGama = false;
+  let gamaValue = 0;
   let seenChrm = false;
+  let chrmValues: number[] | null = null;
   let seenPhys = false;
   let seenBkgd = false;
   let seenTrns = false;
@@ -487,8 +510,14 @@ function parseAndValidatePngInternal(
     } else if (chunkType === 'IHDR') {
       return { ok: false, reason: 'Decoded PNG contains a duplicate IHDR chunk.' };
     } else if (chunkType === 'PLTE') {
-      if (colorType === 0 || colorType === 4) {
-        return { ok: false, reason: 'Decoded PNG PLTE chunk is prohibited for grayscale color types.' };
+      // Canonical sanitized-output privacy policy (R4.1-AUD-03): optional PLTE on
+      // truecolor PNGs (colorType 2 / 6) is spec-legal but deliberately disallowed so
+      // unused palette entries cannot carry covert payloads.
+      if (colorType !== 3) {
+        return {
+          ok: false,
+          reason: 'Decoded PNG PLTE chunk is only permitted for indexed-color (colorType 3) outputs.',
+        };
       }
       if (seenIdat || seenPlte || seenBkgd || seenTrns) {
         return { ok: false, reason: 'Decoded PNG PLTE chunk is duplicated or out of order.' };
@@ -497,7 +526,7 @@ function parseAndValidatePngInternal(
         return { ok: false, reason: 'Decoded PNG contains an invalid PLTE chunk length.' };
       }
       const entries = chunkLen / 3;
-      if (colorType === 3 && entries > (1 << bitDepth)) {
+      if (entries > (1 << bitDepth)) {
         return {
           ok: false,
           reason: 'Decoded PNG PLTE entry count exceeds indexed color bit depth limit.',
@@ -524,6 +553,7 @@ function parseAndValidatePngInternal(
       if (gamma === 0 || gamma > 2_147_483_647) {
         return { ok: false, reason: 'Decoded PNG gAMA value is out of valid range.' };
       }
+      gamaValue = gamma;
       seenGama = true;
     } else if (chunkType === 'cHRM') {
       if (seenIdat || seenPlte || seenChrm) {
@@ -532,12 +562,31 @@ function parseAndValidatePngInternal(
       if (chunkLen !== 32) {
         return { ok: false, reason: 'Decoded PNG cHRM chunk must be exactly 32 bytes.' };
       }
+      const vals: number[] = [];
       for (let i = 0; i < 8; i++) {
         const val = readUint32BE(bytes, dataStart + i * 4);
-        if (val === 0 || val > 100_000) {
+        if (val > 100_000) {
           return { ok: false, reason: 'Decoded PNG cHRM chromaticity value is out of valid range.' };
         }
+        vals.push(val);
       }
+      const [whiteX, whiteY, redX, redY, greenX, greenY, blueX, blueY] = vals;
+      if (whiteY === 0) {
+        return { ok: false, reason: 'Decoded PNG cHRM white point y coordinate must be positive.' };
+      }
+      if (
+        whiteX + whiteY > 100_000 ||
+        redX + redY > 100_000 ||
+        greenX + greenY > 100_000 ||
+        blueX + blueY > 100_000
+      ) {
+        return { ok: false, reason: 'Decoded PNG cHRM chromaticity pair sum exceeds 1.0.' };
+      }
+      const twiceTriangleArea = (redX - blueX) * (greenY - blueY) - (greenX - blueX) * (redY - blueY);
+      if (twiceTriangleArea === 0) {
+        return { ok: false, reason: 'Decoded PNG cHRM RGB chromaticity primaries are collinear.' };
+      }
+      chrmValues = vals;
       seenChrm = true;
     } else if (chunkType === 'pHYs') {
       if (seenIdat || seenPhys) {
@@ -636,6 +685,22 @@ function parseAndValidatePngInternal(
   if (colorType === 3 && !seenPlte) {
     return { ok: false, reason: 'Decoded indexed PNG is missing required PLTE chunk.' };
   }
+  if (seenSrgb && seenGama && gamaValue !== CANONICAL_SRGB_GAMA) {
+    return {
+      ok: false,
+      reason: 'Decoded PNG gAMA value is inconsistent with sRGB chunk.',
+    };
+  }
+  if (seenSrgb && seenChrm && chrmValues) {
+    for (let i = 0; i < CANONICAL_SRGB_CHRM.length; i++) {
+      if (chrmValues[i] !== CANONICAL_SRGB_CHRM[i]) {
+        return {
+          ok: false,
+          reason: 'Decoded PNG cHRM chromaticity values are inconsistent with sRGB chunk.',
+        };
+      }
+    }
+  }
   if (offset !== bytes.length) {
     return { ok: false, reason: 'Decoded PNG contains unexpected trailing bytes after IEND.' };
   }
@@ -667,8 +732,10 @@ function parseAndValidatePngInternal(
 }
 
 /**
- * Strictly validates a sanitized PNG data URI synchronously (structural chunks, CRC,
- * allowlisted chunk policy rejecting text/metadata chunks, contiguous IDAT, and zlib header).
+ * Synchronous structural PNG validator (chunk allowlist, canonical `PLTE`/`cHRM`/`sRGB`/`gAMA`
+ * rules, CRC-32, exact IHDR dimension match, contiguous `IDAT`, trailing bytes, and zlib header).
+ * Suitable for memoized UI render gating and synchronous defensive checks.
+ * Does NOT decompress `IDAT` — use `validateSanitizedPngDataUrlAsync()` at gateway acceptance boundaries.
  */
 export function validateSanitizedPngDataUrl(
   dataUrl: unknown,
@@ -682,10 +749,11 @@ export function validateSanitizedPngDataUrl(
 }
 
 /**
- * Fully validates a sanitized PNG data URI asynchronously (R4-2 / F-02):
+ * Authoritative asynchronous PNG validator (R4-2 / F-02 + R4.2):
  * runs all synchronous structural/chunk/CRC/metadata checks AND decompresses the
  * concatenated `IDAT` zlib stream using native `DecompressionStream('deflate')` with
  * an exact scanline byte budget and per-row filter-type validation.
+ * Trailing zlib bytes or malformed deflate streams are rejected by `DecompressionStream`.
  */
 export async function validateSanitizedPngDataUrlAsync(
   dataUrl: unknown,

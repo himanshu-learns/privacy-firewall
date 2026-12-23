@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Eye, EyeOff, Lock, ScanLine } from 'lucide-react';
 import {
   getVerificationStatusCopy,
@@ -6,6 +6,7 @@ import {
   isValidImageDimension,
   resolveVerificationStatus,
   stripStatusPrefix,
+  validateSanitizedPngDataUrl,
   type EngineProcessingResult,
   type OcrPipelineStatus,
   type OcrProgressUpdate,
@@ -33,6 +34,23 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
 }) => {
   const [layoutMode, setLayoutMode] = useState<PreviewLayoutMode>('side_by_side');
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(false);
+
+  const isSanitizedPngStructurallyValid = useMemo(() => {
+    if (
+      !result?.sanitizedDataUrl ||
+      !result.verified ||
+      !isValidImageDimension(result.imageWidth) ||
+      !isValidImageDimension(result.imageHeight) ||
+      !isSafePngDataUriFormat(result.sanitizedDataUrl)
+    ) {
+      return false;
+    }
+    return validateSanitizedPngDataUrl(
+      result.sanitizedDataUrl,
+      result.imageWidth,
+      result.imageHeight
+    ).ok;
+  }, [result?.sanitizedDataUrl, result?.verified, result?.imageWidth, result?.imageHeight]);
 
   const showOriginal = layoutMode === 'side_by_side' || layoutMode === 'original';
   const showSanitized = layoutMode === 'side_by_side' || layoutMode === 'sanitized';
@@ -248,11 +266,7 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
               </div>
 
               <div className="relative rounded-md border border-[#1E2936] bg-[#070A0E] overflow-hidden">
-                {result?.sanitizedDataUrl &&
-                result.verified &&
-                isValidImageDimension(result.imageWidth) &&
-                isValidImageDimension(result.imageHeight) &&
-                isSafePngDataUriFormat(result.sanitizedDataUrl) ? (
+                {isSanitizedPngStructurallyValid && result?.sanitizedDataUrl ? (
                   <img
                     src={result.sanitizedDataUrl}
                     alt="Sanitized screenshot with opaque black redaction masks"
