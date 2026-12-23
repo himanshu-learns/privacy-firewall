@@ -13,6 +13,9 @@ import {
   type UnifiedObservationInput,
   type VisualEngineAdapter,
 } from '../src/engine/index.ts';
+import { createValidTestPngDataUrl } from './helpers/pngFixture.ts';
+
+const VALID_TEST_PNG_DATA_URL = createValidTestPngDataUrl(800, 600);
 
 function makeFakeScreenshot(width = 800, height = 600): SourceImagePayload {
   return {
@@ -65,7 +68,7 @@ function makeVerifiedVisualResult(
     uncertainDetections: [],
     redactedCount: 1,
     categoriesDetected: ['email'],
-    sanitizedDataUrl: 'data:image/png;base64,SANITIZED',
+    sanitizedDataUrl: VALID_TEST_PNG_DATA_URL,
     sanitizedBlob: new Blob(['sanitized-png'], { type: 'image/png' }),
     ...overrides,
   };

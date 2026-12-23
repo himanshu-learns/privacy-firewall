@@ -19,17 +19,22 @@ export const SAFE_IDENTIFIER_MAX_LENGTH = 128;
 export const SAFE_IDENTIFIER_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ISO_8601_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+// Strict RFC 3339 / ISO-8601 calendar timestamp: rejects hour 24:xx, month 00/13, minute/second 60+, invalid offsets.
+const ISO_8601_REGEX =
+  /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
 
 const CREDENTIAL_PREFIX_REGEX =
-  /(^|[-_.:])(sk|pk|rk|ghp|gho|ghu|ghs|ghr|glpat|xox[baprs]|pat|jwt)[-_.:]/i;
-const CLOUD_KEY_REGEX = /(akia|asia)[0-9a-z]{12,}|aiza[0-9a-z_-]{16,}/i;
+  /(^|[-_.:])(sk|pk|rk|gh[pousr]|github[-_]?pat|glpat|xox[baprs]|xapp|pat|jwt|npm|hf|sq0(?:atp|csp))[-_.:]/i;
+const CLOUD_KEY_REGEX = /(akia|asia)[0-9a-z]{12,}|aiza[0-9a-z_-]{16,}|eyj[a-z0-9_-]{8,}/i;
 const SENSITIVE_KEYWORD_REGEX =
-  /(^|[-_.:])(password|passwd|pwd|secret|apikey|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|bearer|credential|private[-_]?key|token|otp|cvv|ssn)($|[-_.:0-9])/i;
+  /(^|[-_.:])(password|passwd|pwd|secret|apikey|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|bearer|credential|private[-_]?key|client[-_]?secret|token|otp|cvv|ssn)($|[-_.:0-9])/i;
+// Strong multi-character credential keywords also caught when concatenated (e.g. mySecret9911, userPassword1).
+const STRONG_CONCAT_KEYWORD_REGEX =
+  /(password|passwd|secret|apikey|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|private[-_]?key|client[-_]?secret|bearer)/i;
 const LONG_OPAQUE_RUN_REGEX = /[A-Za-z0-9]{28,}/;
-const SEPARATOR_HEX_RUN_REGEX = /^[0-9a-f]{24,}$/i;
+const SEPARATOR_HEX_RUN_REGEX = /^[0-9a-f]{20,}$/i;
 const CREDENTIAL_SPLIT_REGEX =
-  /(^|[-_.:])(sk|pk|rk|ghp|gho|ghu|ghs|ghr|glpat|xox[baprs]|pat|jwt)([-_.:](live|test|prod|dev|key|api))?[-_.:][a-z0-9]{8,}/i;
+  /(^|[-_.:])(sk|pk|rk|gh[pousr]|glpat|xox[baprs]|xapp|pat|jwt|npm|hf)([-_.:](live|test|prod|dev|key|api))?[-_.:][a-z0-9]{8,}/i;
 
 function computeShannonEntropy(str: string): number {
   if (str.length === 0) return 0;
@@ -45,20 +50,34 @@ function computeShannonEntropy(str: string): number {
   return entropy;
 }
 
+/**
+ * Heuristic check for opaque/high-entropy secret tokens inside identifier fields.
+ *
+ * Known heuristic limitations (documented by design to avoid excessive false positives):
+ * - Very short undelimited random tokens (< 16 chars) without known prefixes or keywords
+ *   (e.g. short alphanumeric session slugs) cannot be reliably distinguished from valid IDs.
+ * - Callers should always pass opaque, non-sensitive identifiers (such as UUIDs).
+ */
 function hasHighEntropySecretPattern(value: string): boolean {
   const compact = value.replace(/[._:-]/g, '');
-  if (compact.length < 24) return false;
+  if (compact.length < 16) return false;
   if (SEPARATOR_HEX_RUN_REGEX.test(compact)) return true;
 
   const hasLower = /[a-z]/.test(compact);
   const hasUpper = /[A-Z]/.test(compact);
   const hasDigit = /[0-9]/.test(compact);
   const classCount = (hasLower ? 1 : 0) + (hasUpper ? 1 : 0) + (hasDigit ? 1 : 0);
+  const digitCount = (compact.match(/[0-9]/g) ?? []).length;
+  const entropy = computeShannonEntropy(compact);
 
-  if (classCount >= 2 && computeShannonEntropy(compact) >= 3.6) {
+  // Shorter undelimited/separator tokens (16..23 chars): require all 3 classes, >= 3 digits, and high entropy.
+  if (compact.length < 24) {
+    return hasLower && hasUpper && hasDigit && digitCount >= 3 && entropy >= 3.7;
+  }
+
+  if (classCount >= 2 && entropy >= 3.6) {
     // Allow readable descriptive lowercase+single-digit labels (e.g. policy names with words),
     // but flag token-like strings with multiple digits or mixed casing.
-    const digitCount = (compact.match(/[0-9]/g) ?? []).length;
     if (hasUpper || digitCount >= 3) {
       return true;
     }
@@ -128,6 +147,7 @@ export function validateSafeIdentifier(
       CREDENTIAL_SPLIT_REGEX.test(value) ||
       CLOUD_KEY_REGEX.test(value) ||
       SENSITIVE_KEYWORD_REGEX.test(value) ||
+      STRONG_CONCAT_KEYWORD_REGEX.test(value) ||
       LONG_OPAQUE_RUN_REGEX.test(value) ||
       hasHighEntropySecretPattern(value)
     ) {

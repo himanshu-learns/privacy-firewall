@@ -15,6 +15,8 @@ import {
   createCanonicalPolicySnapshot,
   DEFAULT_PRIVACY_POLICY,
   getVerificationStatusCopy,
+  isSafePngDataUriFormat,
+  isValidImageDimension,
   loadImageFileToMemory,
   loadSyntheticCanvasToMemory,
   processUnifiedObservation,
@@ -590,7 +592,12 @@ export const UnifiedGatewayWorkspace: React.FC = () => {
             </div>
           )}
 
-          {result?.verified && result.sanitizedImage && result.sanitizedAccessibilityTree && (
+          {result?.verified &&
+            result.sanitizedImage &&
+            result.sanitizedAccessibilityTree &&
+            isValidImageDimension(result.sanitizedImage.width) &&
+            isValidImageDimension(result.sanitizedImage.height) &&
+            isSafePngDataUriFormat(result.sanitizedImage.dataUrl) && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-1">
               <div className="rounded-md bg-[#090D12] border border-[#1E2936] p-3 space-y-2">
                 <div className="text-xs font-medium text-[#E6EDF3]">Sanitized Screenshot</div>

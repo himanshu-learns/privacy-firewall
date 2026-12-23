@@ -31,6 +31,7 @@ export type GatewayFailureReasonCode =
   | 'VISUAL_RESIDUAL_OCR_FAILED'
   | 'VISUAL_RESIDUAL_OCR_LOW_CONFIDENCE'
   | 'VISUAL_RESIDUAL_OCR_INSUFFICIENT_COVERAGE'
+  | 'INVALID_SANITIZED_IMAGE'
   | 'ACCESSIBILITY_NOT_VERIFIED'
   | 'METADATA_LEAK_DETECTED'
   | 'UNEXPECTED_GATEWAY_ERROR';
@@ -237,6 +238,12 @@ export interface VisualEngineAdapter {
    * or is cancelled so the hung worker can be terminated and recreated safely.
    */
   resetWorker?(): Promise<void> | void;
+
+  /**
+   * Optional epoch-scoped reset hook keyed to the specific run AbortSignal so
+   * cancelling an older/stale run can never terminate a newer session's worker.
+   */
+  resetWorkerForSignal?(signal: AbortSignal): Promise<void> | void;
 }
 
 /**
