@@ -1,13 +1,19 @@
 /**
  * Strict, pure-TypeScript PNG data URI validator (browser & Node compatible).
  *
- * Security goals (R3):
+ * Security goals (R3 + R4):
  * - Accept ONLY canonical base64 PNG data URIs (`data:image/png;base64,...`).
  * - Reject HTTP/HTTPS/blob/file/javascript/SVG/JPEG/other schemes and whitespace.
- * - Validate canonical base64 encoding and enforce bounded byte/dimension/pixel limits.
+ * - Validate canonical base64 encoding (including unused padding bits) and PNG magic signature
+ *   even on the synchronous fast-path check (`isSafePngDataUriFormat`).
+ * - Enforce bounded encoded byte, dimension, pixel, and decompressed scanline limits.
  * - Decode and verify PNG signature, chunk bounds, IEEE 802.3 CRC-32 per chunk,
- *   IHDR validity & exact dimension match, at least one non-empty IDAT chunk,
- *   and a terminating zero-length IEND chunk with zero trailing bytes.
+ *   IHDR validity & exact dimension match, safe chunk allowlist (rejecting `tEXt`, `iTXt`,
+ *   `zTXt`, `eXIf`, `tIME`, and unknown ancillary chunks), contiguous non-empty `IDAT` stream,
+ *   RFC 1950 zlib header sanity, and a terminating zero-length `IEND` chunk with zero trailing bytes.
+ * - Asynchronously decompress `IDAT` via native `DecompressionStream('deflate')` with a strict
+ *   output cap equal to the exact expected PNG scanline byte length, verifying valid filter bytes (0..4)
+ *   for both non-interlaced and Adam7 interlaced PNGs.
  */
 
 export const PNG_DATA_URI_PREFIX = 'data:image/png;base64,';
@@ -15,6 +21,7 @@ export const MAX_SANITIZED_PNG_DATA_URL_LENGTH = 32 * 1024 * 1024;
 export const MAX_SANITIZED_PNG_BYTES = 24 * 1024 * 1024;
 export const MAX_SANITIZED_IMAGE_DIMENSION = 16_384;
 export const MAX_SANITIZED_IMAGE_PIXELS = 40_000_000;
+export const MAX_DECOMPRESSED_PNG_BYTES = 160 * 1024 * 1024;
 
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -26,6 +33,43 @@ const ALLOWED_BIT_DEPTHS_BY_COLOR_TYPE: Readonly<Record<number, ReadonlySet<numb
   4: new Set([8, 16]), // Grayscale with alpha
   6: new Set([8, 16]), // Truecolor with alpha
 };
+
+const SAMPLES_PER_PIXEL_BY_COLOR_TYPE: Readonly<Record<number, number>> = {
+  0: 1,
+  2: 3,
+  3: 1,
+  4: 2,
+  6: 4,
+};
+
+/**
+ * Explicitly allow only safe structural and color-management PNG chunks.
+ * All text/metadata chunks (`tEXt`, `iTXt`, `zTXt`, `eXIf`, `tIME`, etc.) and any
+ * unrecognized ancillary chunks are rejected to prevent hidden sensitive data leakage.
+ */
+const ALLOWED_PNG_CHUNK_TYPES: ReadonlySet<string> = new Set([
+  'IHDR',
+  'PLTE',
+  'tRNS',
+  'sRGB',
+  'gAMA',
+  'cHRM',
+  'pHYs',
+  'bKGD',
+  'IDAT',
+  'IEND',
+]);
+
+// Adam7 interlace pass parameters: [xStart, yStart, xStep, yStep]
+const ADAM7_PASSES: ReadonlyArray<readonly [number, number, number, number]> = [
+  [0, 0, 8, 8],
+  [4, 0, 8, 8],
+  [0, 4, 4, 8],
+  [2, 0, 4, 4],
+  [0, 2, 2, 4],
+  [1, 0, 2, 2],
+  [0, 1, 1, 2],
+];
 
 // Precompute IEEE 802.3 CRC-32 lookup table (PNG chunk checksums).
 const CRC32_TABLE = new Uint32Array(256);
@@ -64,12 +108,28 @@ function decodeBase64Char(code: number): number {
   return -1;
 }
 
+function hasCanonicalBase64PaddingBits(b64: string): boolean {
+  if (b64.length === 0 || b64.length % 4 !== 0 || !BASE64_REGEX.test(b64)) {
+    return false;
+  }
+  const len = b64.length;
+  if (b64.endsWith('==')) {
+    const c1 = decodeBase64Char(b64.charCodeAt(len - 3));
+    return c1 >= 0 && (c1 & 0x0f) === 0;
+  }
+  if (b64.endsWith('=')) {
+    const c2 = decodeBase64Char(b64.charCodeAt(len - 2));
+    return c2 >= 0 && (c2 & 0x03) === 0;
+  }
+  return true;
+}
+
 /**
  * Strictly decodes canonical padded base64 into bytes.
  * Rejects invalid characters, wrong length, malformed padding, and non-zero unused padding bits.
  */
 function decodeStrictBase64(b64: string, maxBytes: number): Uint8Array | null {
-  if (b64.length === 0 || b64.length % 4 !== 0 || !BASE64_REGEX.test(b64)) {
+  if (!hasCanonicalBase64PaddingBits(b64)) {
     return null;
   }
 
@@ -96,7 +156,6 @@ function decodeStrictBase64(b64: string, maxBytes: number): Uint8Array | null {
 
     if (isLast && padding === 2) {
       if (c2Raw !== 61 || c3Raw !== 61) return null;
-      // Unused low 4 bits of c1 must be zero for canonical encoding.
       if ((c1 & 0x0f) !== 0) return null;
       out[outIdx++] = (c0 << 2) | (c1 >>> 4);
       continue;
@@ -107,7 +166,6 @@ function decodeStrictBase64(b64: string, maxBytes: number): Uint8Array | null {
 
     if (isLast && padding === 1) {
       if (c3Raw !== 61) return null;
-      // Unused low 2 bits of c2 must be zero for canonical encoding.
       if ((c2 & 0x03) !== 0) return null;
       out[outIdx++] = (c0 << 2) | (c1 >>> 4);
       out[outIdx++] = ((c1 & 0x0f) << 4) | (c2 >>> 2);
@@ -125,6 +183,23 @@ function decodeStrictBase64(b64: string, maxBytes: number): Uint8Array | null {
   return out;
 }
 
+function decodeBase64Prefix(b64Prefix: string): Uint8Array | null {
+  if (b64Prefix.length < 12) return null;
+  const out = new Uint8Array(9);
+  let outIdx = 0;
+  for (let i = 0; i < 12; i += 4) {
+    const c0 = decodeBase64Char(b64Prefix.charCodeAt(i));
+    const c1 = decodeBase64Char(b64Prefix.charCodeAt(i + 1));
+    const c2 = decodeBase64Char(b64Prefix.charCodeAt(i + 2));
+    const c3 = decodeBase64Char(b64Prefix.charCodeAt(i + 3));
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return null;
+    out[outIdx++] = (c0 << 2) | (c1 >>> 4);
+    out[outIdx++] = ((c1 & 0x0f) << 4) | (c2 >>> 2);
+    out[outIdx++] = ((c2 & 0x03) << 6) | c3;
+  }
+  return out;
+}
+
 export function isValidImageDimension(value: unknown): value is number {
   return (
     typeof value === 'number' &&
@@ -136,8 +211,8 @@ export function isValidImageDimension(value: unknown): value is number {
 }
 
 /**
- * Fast synchronous check suitable for React render gating and export checks.
- * Rejects any non-PNG data URI scheme, malformed prefix, invalid dimensions, or oversized strings.
+ * Fast synchronous check suitable for React render gating and export checks (R4-8 / F-08).
+ * Validates PNG data URI prefix, canonical base64 length/padding bits, and the 8-byte PNG signature.
  */
 export function isSafePngDataUriFormat(dataUrl: unknown): dataUrl is string {
   if (typeof dataUrl !== 'string') return false;
@@ -145,22 +220,134 @@ export function isSafePngDataUriFormat(dataUrl: unknown): dataUrl is string {
   if (dataUrl.length > MAX_SANITIZED_PNG_DATA_URL_LENGTH) return false;
   if (!dataUrl.startsWith(PNG_DATA_URI_PREFIX)) return false;
   const payload = dataUrl.slice(PNG_DATA_URI_PREFIX.length);
-  return payload.length > 0 && payload.length % 4 === 0 && BASE64_REGEX.test(payload);
+  // Minimum PNG (45 bytes) encodes to 60 base64 characters.
+  if (payload.length < 60 || !hasCanonicalBase64PaddingBits(payload)) return false;
+  const head = decodeBase64Prefix(payload.slice(0, 12));
+  if (!head) return false;
+  for (let i = 0; i < PNG_SIGNATURE.length; i++) {
+    if (head[i] !== PNG_SIGNATURE[i]) return false;
+  }
+  return true;
+}
+
+interface ParsedPngMetadata {
+  width: number;
+  height: number;
+  byteLength: number;
+  bitDepth: number;
+  colorType: number;
+  interlace: number;
+  bytes: Uint8Array;
+  idatRanges: ReadonlyArray<{ start: number; end: number }>;
 }
 
 export type PngValidationResult =
-  | { ok: true; width: number; height: number; byteLength: number }
+  | {
+      ok: true;
+      width: number;
+      height: number;
+      byteLength: number;
+      bitDepth: number;
+      colorType: number;
+      interlace: number;
+    }
   | { ok: false; reason: string };
 
-/**
- * Strictly validates a sanitized PNG data URI and confirms its decoded IHDR
- * dimensions match the provided metadata.
- */
-export function validateSanitizedPngDataUrl(
+export type PngAsyncValidationResult =
+  | {
+      ok: true;
+      width: number;
+      height: number;
+      byteLength: number;
+      bitDepth: number;
+      colorType: number;
+      interlace: number;
+      decompressedByteLength: number;
+      bytes: Uint8Array;
+    }
+  | { ok: false; reason: string };
+
+function computePngScanlineLayout(
+  width: number,
+  height: number,
+  bitDepth: number,
+  colorType: number,
+  interlace: number
+): { totalBytes: number; filterByteOffsets: number[] } {
+  const samplesPerPixel = SAMPLES_PER_PIXEL_BY_COLOR_TYPE[colorType];
+  const bitsPerPixel = samplesPerPixel * bitDepth;
+
+  if (interlace === 0) {
+    const scanlineBytes = Math.ceil((width * bitsPerPixel) / 8);
+    const rowStride = 1 + scanlineBytes;
+    const totalBytes = rowStride * height;
+    const filterByteOffsets: number[] = [];
+    for (let y = 0; y < height; y++) {
+      filterByteOffsets.push(y * rowStride);
+    }
+    return { totalBytes, filterByteOffsets };
+  }
+
+  let totalBytes = 0;
+  const filterByteOffsets: number[] = [];
+  for (const [xStart, yStart, xStep, yStep] of ADAM7_PASSES) {
+    if (width <= xStart || height <= yStart) continue;
+    const passW = Math.floor((width - 1 - xStart) / xStep) + 1;
+    const passH = Math.floor((height - 1 - yStart) / yStep) + 1;
+    if (passW <= 0 || passH <= 0) continue;
+    const rowStride = 1 + Math.ceil((passW * bitsPerPixel) / 8);
+    for (let y = 0; y < passH; y++) {
+      filterByteOffsets.push(totalBytes + y * rowStride);
+    }
+    totalBytes += rowStride * passH;
+  }
+  return { totalBytes, filterByteOffsets };
+}
+
+function validateZlibHeader(idatRanges: ReadonlyArray<{ start: number; end: number }>, bytes: Uint8Array): string | null {
+  let totalIdatLen = 0;
+  const firstSix = new Uint8Array(6);
+  let copied = 0;
+
+  for (const range of idatRanges) {
+    const len = range.end - range.start;
+    totalIdatLen += len;
+    if (copied < 6 && len > 0) {
+      const take = Math.min(6 - copied, len);
+      firstSix.set(bytes.subarray(range.start, range.start + take), copied);
+      copied += take;
+    }
+  }
+
+  // Minimum RFC 1950 zlib stream: 2-byte header + >= 0 deflate bytes + 4-byte Adler-32 trailer.
+  if (totalIdatLen < 6) {
+    return 'Decoded PNG IDAT zlib stream is truncated.';
+  }
+
+  const cmf = firstSix[0];
+  const flg = firstSix[1];
+  const cm = cmf & 0x0f;
+  const cinfo = (cmf >>> 4) & 0x0f;
+  const fdict = (flg >>> 5) & 0x01;
+
+  if (cm !== 8 || cinfo > 7) {
+    return 'Decoded PNG IDAT does not contain a valid deflate zlib header.';
+  }
+  if (((cmf << 8) + flg) % 31 !== 0) {
+    return 'Decoded PNG IDAT zlib header failed checksum validation.';
+  }
+  if (fdict !== 0) {
+    return 'Decoded PNG IDAT zlib stream uses unsupported preset dictionary.';
+  }
+
+  return null;
+}
+
+function parseAndValidatePngInternal(
   dataUrl: unknown,
   expectedWidth: unknown,
   expectedHeight: unknown
-): PngValidationResult {
+): { ok: true; meta: ParsedPngMetadata } | { ok: false; reason: string } {
   if (!isValidImageDimension(expectedWidth) || !isValidImageDimension(expectedHeight)) {
     return {
       ok: false,
@@ -207,9 +394,15 @@ export function validateSanitizedPngDataUrl(
   let chunkIndex = 0;
   let ihdrWidth = 0;
   let ihdrHeight = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
   let seenIhdr = false;
   let seenIdat = false;
+  let closedIdatSequence = false;
   let seenIend = false;
+  let seenPlte = false;
+  const idatRanges: Array<{ start: number; end: number }> = [];
 
   while (offset < bytes.length) {
     if (offset + 12 > bytes.length) {
@@ -226,7 +419,6 @@ export function validateSanitizedPngDataUrl(
       return { ok: false, reason: 'Decoded PNG contains an out-of-bounds chunk length.' };
     }
 
-    // Chunk type must be 4 ASCII letters.
     for (let i = 0; i < 4; i++) {
       const ch = bytes[typeStart + i];
       const isAlpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
@@ -242,6 +434,13 @@ export function validateSanitizedPngDataUrl(
       bytes[typeStart + 3]
     );
 
+    if (!ALLOWED_PNG_CHUNK_TYPES.has(chunkType)) {
+      return {
+        ok: false,
+        reason: `Decoded PNG contains disallowed ancillary or metadata chunk (${chunkType}).`,
+      };
+    }
+
     const expectedCrc = readUint32BE(bytes, crcStart);
     const actualCrc = crc32(bytes, typeStart, crcStart);
     if (actualCrc !== expectedCrc) {
@@ -254,11 +453,11 @@ export function validateSanitizedPngDataUrl(
       }
       ihdrWidth = readUint32BE(bytes, dataStart);
       ihdrHeight = readUint32BE(bytes, dataStart + 4);
-      const bitDepth = bytes[dataStart + 8];
-      const colorType = bytes[dataStart + 9];
+      bitDepth = bytes[dataStart + 8];
+      colorType = bytes[dataStart + 9];
       const compression = bytes[dataStart + 10];
       const filter = bytes[dataStart + 11];
-      const interlace = bytes[dataStart + 12];
+      interlace = bytes[dataStart + 12];
 
       if (!isValidImageDimension(ihdrWidth) || !isValidImageDimension(ihdrHeight)) {
         return { ok: false, reason: 'Decoded PNG IHDR dimensions are invalid.' };
@@ -276,8 +475,19 @@ export function validateSanitizedPngDataUrl(
       seenIhdr = true;
     } else if (chunkType === 'IHDR') {
       return { ok: false, reason: 'Decoded PNG contains a duplicate IHDR chunk.' };
+    } else if (chunkType === 'PLTE') {
+      if (seenIdat || seenPlte || chunkLen === 0 || chunkLen % 3 !== 0 || chunkLen > 768) {
+        return { ok: false, reason: 'Decoded PNG contains an invalid PLTE chunk.' };
+      }
+      seenPlte = true;
     } else if (chunkType === 'IDAT') {
-      if (chunkLen > 0) seenIdat = true;
+      if (closedIdatSequence) {
+        return { ok: false, reason: 'Decoded PNG IDAT chunks must be contiguous.' };
+      }
+      if (chunkLen > 0) {
+        seenIdat = true;
+        idatRanges.push({ start: dataStart, end: crcStart });
+      }
     } else if (chunkType === 'IEND') {
       if (chunkLen !== 0) {
         return { ok: false, reason: 'Decoded PNG IEND chunk must have zero length.' };
@@ -285,6 +495,8 @@ export function validateSanitizedPngDataUrl(
       seenIend = true;
       offset = nextOffset;
       break;
+    } else if (seenIdat) {
+      closedIdatSequence = true;
     }
 
     offset = nextOffset;
@@ -297,6 +509,9 @@ export function validateSanitizedPngDataUrl(
       reason: 'Decoded PNG is missing required IHDR, IDAT, or IEND chunks.',
     };
   }
+  if (colorType === 3 && !seenPlte) {
+    return { ok: false, reason: 'Decoded indexed PNG is missing required PLTE chunk.' };
+  }
   if (offset !== bytes.length) {
     return { ok: false, reason: 'Decoded PNG contains unexpected trailing bytes after IEND.' };
   }
@@ -307,5 +522,170 @@ export function validateSanitizedPngDataUrl(
     };
   }
 
-  return { ok: true, width: ihdrWidth, height: ihdrHeight, byteLength: bytes.length };
+  const zlibHeaderErr = validateZlibHeader(idatRanges, bytes);
+  if (zlibHeaderErr) {
+    return { ok: false, reason: zlibHeaderErr };
+  }
+
+  return {
+    ok: true,
+    meta: {
+      width: ihdrWidth,
+      height: ihdrHeight,
+      byteLength: bytes.length,
+      bitDepth,
+      colorType,
+      interlace,
+      bytes,
+      idatRanges,
+    },
+  };
+}
+
+/**
+ * Strictly validates a sanitized PNG data URI synchronously (structural chunks, CRC,
+ * allowlisted chunk policy rejecting text/metadata chunks, contiguous IDAT, and zlib header).
+ */
+export function validateSanitizedPngDataUrl(
+  dataUrl: unknown,
+  expectedWidth: unknown,
+  expectedHeight: unknown
+): PngValidationResult {
+  const parsed = parseAndValidatePngInternal(dataUrl, expectedWidth, expectedHeight);
+  if (!parsed.ok) return parsed;
+  const { width, height, byteLength, bitDepth, colorType, interlace } = parsed.meta;
+  return { ok: true, width, height, byteLength, bitDepth, colorType, interlace };
+}
+
+/**
+ * Fully validates a sanitized PNG data URI asynchronously (R4-2 / F-02):
+ * runs all synchronous structural/chunk/CRC/metadata checks AND decompresses the
+ * concatenated `IDAT` zlib stream using native `DecompressionStream('deflate')` with
+ * an exact scanline byte budget and per-row filter-type validation.
+ */
+export async function validateSanitizedPngDataUrlAsync(
+  dataUrl: unknown,
+  expectedWidth: unknown,
+  expectedHeight: unknown
+): Promise<PngAsyncValidationResult> {
+  const parsed = parseAndValidatePngInternal(dataUrl, expectedWidth, expectedHeight);
+  if (!parsed.ok) return parsed;
+
+  const { width, height, byteLength, bitDepth, colorType, interlace, bytes, idatRanges } =
+    parsed.meta;
+
+  const layout = computePngScanlineLayout(width, height, bitDepth, colorType, interlace);
+  if (!Number.isSafeInteger(layout.totalBytes) || layout.totalBytes <= 0) {
+    return { ok: false, reason: 'Decoded PNG scanline size is invalid.' };
+  }
+  if (layout.totalBytes > MAX_DECOMPRESSED_PNG_BYTES) {
+    return {
+      ok: false,
+      reason: 'Decoded PNG decompressed size exceeds maximum allowed safety limit.',
+    };
+  }
+
+  if (typeof DecompressionStream === 'undefined') {
+    return {
+      ok: false,
+      reason: 'Runtime does not support native DecompressionStream required for PNG verification.',
+    };
+  }
+
+  // Concatenate contiguous IDAT payload slices.
+  let totalIdatBytes = 0;
+  for (const r of idatRanges) totalIdatBytes += r.end - r.start;
+  const idatPayload = new Uint8Array(totalIdatBytes);
+  let writePos = 0;
+  for (const r of idatRanges) {
+    idatPayload.set(bytes.subarray(r.start, r.end), writePos);
+    writePos += r.end - r.start;
+  }
+
+  const ds = new DecompressionStream('deflate');
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+
+  // Track exact filter-byte offsets while streaming so we never buffer unbounded output.
+  const filterOffsets = layout.filterByteOffsets;
+  let nextFilterIdx = 0;
+  let totalDecompressed = 0;
+  let streamError: string | null = null;
+
+  const writePromise = (async () => {
+    try {
+      await writer.write(idatPayload);
+      await writer.close();
+    } catch {
+      // Reader will observe stream failure cleanly.
+    }
+  })();
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      const chunkStart = totalDecompressed;
+      const chunkEnd = chunkStart + value.byteLength;
+      if (chunkEnd > layout.totalBytes) {
+        streamError = 'Decoded PNG IDAT stream decompressed to more bytes than IHDR dimensions permit.';
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+
+      while (nextFilterIdx < filterOffsets.length) {
+        const fOffset = filterOffsets[nextFilterIdx];
+        if (fOffset >= chunkEnd) break;
+        const filterByte = value[fOffset - chunkStart];
+        if (filterByte > 4) {
+          streamError = 'Decoded PNG scanline contains an invalid filter method byte.';
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        nextFilterIdx += 1;
+      }
+      if (streamError) break;
+
+      totalDecompressed = chunkEnd;
+    }
+  } catch {
+    return {
+      ok: false,
+      reason: 'Decoded PNG IDAT zlib stream failed decompression verification.',
+    };
+  } finally {
+    await writePromise.catch(() => undefined);
+  }
+
+  if (streamError) {
+    return { ok: false, reason: streamError };
+  }
+  if (totalDecompressed !== layout.totalBytes) {
+    return {
+      ok: false,
+      reason: 'Decoded PNG IDAT decompressed length does not match IHDR dimensions.',
+    };
+  }
+
+  return {
+    ok: true,
+    width,
+    height,
+    byteLength,
+    bitDepth,
+    colorType,
+    interlace,
+    decompressedByteLength: totalDecompressed,
+    bytes,
+  };
+}
+
+export function byteArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }

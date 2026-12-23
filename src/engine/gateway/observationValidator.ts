@@ -19,18 +19,50 @@ export const SAFE_IDENTIFIER_MAX_LENGTH = 128;
 export const SAFE_IDENTIFIER_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// Strict RFC 3339 / ISO-8601 calendar timestamp: rejects hour 24:xx, month 00/13, minute/second 60+, invalid offsets.
+/**
+ * Strict RFC 3339 / ISO-8601 calendar timestamp policy (R4-10 / F-10):
+ * - Rejects invalid calendar dates (month 00/13, Feb 31, etc.), hour 24:xx, minute/second 60+.
+ * - Accepts UTC (`Z`) or real-world timezone offsets in range `-12:00` through `+14:00`
+ *   (specifically rejecting impossible offsets like `+23:59`, `+14:30`, or `-13:00`).
+ */
 const ISO_8601_REGEX =
-  /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+  /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,9})?(Z|-(0\d|1[0-1]):[0-5]\d|-12:00|\+(0\d|1[0-3]):[0-5]\d|\+14:00)$/;
 
 const CREDENTIAL_PREFIX_REGEX =
   /(^|[-_.:])(sk|pk|rk|gh[pousr]|github[-_]?pat|glpat|xox[baprs]|xapp|pat|jwt|npm|hf|sq0(?:atp|csp))[-_.:]/i;
 const CLOUD_KEY_REGEX = /(akia|asia)[0-9a-z]{12,}|aiza[0-9a-z_-]{16,}|eyj[a-z0-9_-]{8,}/i;
 const SENSITIVE_KEYWORD_REGEX =
   /(^|[-_.:])(password|passwd|pwd|secret|apikey|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|bearer|credential|private[-_]?key|client[-_]?secret|token|otp|cvv|ssn)($|[-_.:0-9])/i;
-// Strong multi-character credential keywords also caught when concatenated (e.g. mySecret9911, userPassword1).
-const STRONG_CONCAT_KEYWORD_REGEX =
-  /(password|passwd|secret|apikey|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|private[-_]?key|client[-_]?secret|bearer)/i;
+/**
+ * Strong multi-character credential keywords caught when concatenated in camelCase or
+ * prefixed/suffixed forms (e.g. `mySecret9911`, `userPassword1`, `apiKeyProdVal`, `bearerToken1`),
+ * while avoiding common English false positives such as `secretary`, `secretariat`, and `cupbearer`
+ * (R4-7 / F-07).
+ *
+ * Known heuristic limitations:
+ * - Short opaque identifiers (< 16 chars) without known prefixes/keywords cannot be reliably
+ *   distinguished from harmless slugs; callers should always pass opaque non-sensitive IDs.
+ */
+const ALWAYS_SECRET_CONCAT_REGEX =
+  /(password|passwd|apikey|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|private[-_]?key|client[-_]?secret)/i;
+const SECRET_WORD_REGEX = /secret(?!ary|ariat|ly|ive|ed)/i;
+const BEARER_BOUNDARY_REGEX = /(?:^|[-_.:])bearer/i;
+const BEARER_CAMEL_OR_SUFFIX_REGEX =
+  /[a-z0-9]Bearer(?=[A-Z0-9._:-]|$)|bearer(?:token|auth|key|val|secret|id|[A-Z0-9])/i;
+
+function hasConcatenatedSecretKeyword(value: string): boolean {
+  if (ALWAYS_SECRET_CONCAT_REGEX.test(value)) return true;
+  if (SECRET_WORD_REGEX.test(value)) return true;
+  if (BEARER_BOUNDARY_REGEX.test(value)) return true;
+  // Catch camelCase `myBearerToken` and suffixed `bearerToken1` / `userbearer99`,
+  // while avoiding English words like `cupbearer` and `cupbearer-id`.
+  if (/[a-z0-9]Bearer(?=[A-Z0-9._:-]|$)/.test(value)) return true;
+  if (/bearer(?=[A-Z])/.test(value)) return true;
+  if (BEARER_CAMEL_OR_SUFFIX_REGEX.test(value) && !/cupbearer(?!token|auth|key|val|secret|\d)/i.test(value)) {
+    return true;
+  }
+  return false;
+}
 const LONG_OPAQUE_RUN_REGEX = /[A-Za-z0-9]{28,}/;
 const SEPARATOR_HEX_RUN_REGEX = /^[0-9a-f]{20,}$/i;
 const CREDENTIAL_SPLIT_REGEX =
@@ -147,7 +179,7 @@ export function validateSafeIdentifier(
       CREDENTIAL_SPLIT_REGEX.test(value) ||
       CLOUD_KEY_REGEX.test(value) ||
       SENSITIVE_KEYWORD_REGEX.test(value) ||
-      STRONG_CONCAT_KEYWORD_REGEX.test(value) ||
+      hasConcatenatedSecretKeyword(value) ||
       LONG_OPAQUE_RUN_REGEX.test(value) ||
       hasHighEntropySecretPattern(value)
     ) {

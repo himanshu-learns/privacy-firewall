@@ -20,10 +20,11 @@ import {
   verifyGatewayMetadataIsPrivacySafe,
 } from './consistencyChecker';
 import {
+  byteArraysEqual,
   isSafePngDataUriFormat,
   isValidImageDimension,
   MAX_SANITIZED_PNG_BYTES,
-  validateSanitizedPngDataUrl,
+  validateSanitizedPngDataUrlAsync,
 } from './imageValidator';
 import {
   FALLBACK_OBSERVATION_ID,
@@ -53,6 +54,7 @@ import type {
 } from './types';
 
 export const DEFAULT_GATEWAY_TIMEOUT_MS = 45_000;
+const GATEWAY_OCR_RESET_TIMEOUT_MS = 5_000;
 export const MIN_RESIDUAL_OCR_CONFIDENCE = 45;
 
 const WITHHELD_NOTE = '[Withheld due to metadata privacy verification failure]';
@@ -376,13 +378,39 @@ export class SessionGenerationRegistry {
 // worker termination is triggered so a hung worker can NEVER permanently block the queue.
 let ocrQueueTail: Promise<void> = Promise.resolve();
 
+function waitPromiseWithTimeout(
+  promise: Promise<void>,
+  timeoutMs: number
+): Promise<'completed' | 'timed_out'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.then(
+      () => 'completed' as const,
+      () => 'completed' as const
+    ),
+    new Promise<'timed_out'>((resolve) => {
+      timer = setTimeout(() => resolve('timed_out'), timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
 export async function enqueueOcrWorkWithControl<T>(
   work: (slotSignal: AbortSignal) => Promise<T>,
   options: {
     signal?: AbortSignal;
     onResetWorker?: () => Promise<void> | void;
+    resetTimeoutMs?: number;
+    onResetTimeout?: () => void;
   } = {}
 ): Promise<T> {
+  const resetTimeoutMs =
+    typeof options.resetTimeoutMs === 'number' &&
+    Number.isFinite(options.resetTimeoutMs) &&
+    options.resetTimeoutMs > 0
+      ? options.resetTimeoutMs
+      : GATEWAY_OCR_RESET_TIMEOUT_MS;
   const prevTail = ocrQueueTail;
   let releaseSlot!: () => void;
   let slotReleased = false;
@@ -436,6 +464,7 @@ export async function enqueueOcrWorkWithControl<T>(
 
   const slotController = new AbortController();
   let activeResetPromise: Promise<void> | null = null;
+  let resetTimeoutNotified = false;
   const triggerResetOnce = (): Promise<void> | null => {
     if (!options.onResetWorker) return null;
     if (!activeResetPromise) {
@@ -446,12 +475,22 @@ export async function enqueueOcrWorkWithControl<T>(
     return activeResetPromise;
   };
 
+  const waitResetBounded = async (resetPromise: Promise<void>): Promise<void> => {
+    const outcome = await waitPromiseWithTimeout(resetPromise, resetTimeoutMs);
+    if (outcome === 'timed_out' && !resetTimeoutNotified) {
+      resetTimeoutNotified = true;
+      // R4-5 / F-05: A permanently hung reset must not deadlock the FIFO queue.
+      // Quarantine notification lets the engine discard the hung instance safely.
+      options.onResetTimeout?.();
+    }
+  };
+
   const forwardAbort = () => {
     slotController.abort();
     const resetPromise = triggerResetOnce();
     if (resetPromise) {
-      // Also release on reset completion in case `work` hangs indefinitely on abort.
-      void resetPromise.finally(() => releaseSlot());
+      // Release once reset finishes OR resetTimeoutMs elapses so a hung reset cannot stall the queue.
+      void waitResetBounded(resetPromise).finally(() => releaseSlot());
     } else {
       releaseSlot();
     }
@@ -462,10 +501,10 @@ export async function enqueueOcrWorkWithControl<T>(
     return await work(slotController.signal);
   } finally {
     options.signal?.removeEventListener('abort', forwardAbort);
-    // CRITICAL (R3): If cancellation triggered an async worker reset, wait for it
-    // to finish before releasing this FIFO slot so subsequent jobs cannot overlap reset.
+    // CRITICAL (R3 + R4-5): Wait for reset completion up to `resetTimeoutMs` before releasing
+    // the FIFO slot so subsequent jobs never overlap a healthy reset and never deadlock on a hung reset.
     if (activeResetPromise) {
-      await activeResetPromise;
+      await waitResetBounded(activeResetPromise);
     }
     releaseSlot();
   }
@@ -607,8 +646,11 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         },
         {
           signal: context.signal,
+          resetTimeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS,
           onResetWorker: () =>
-            slotEpoch !== null ? terminateOcrWorkerIfEpoch(slotEpoch) : undefined,
+            slotEpoch !== null
+              ? terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS })
+              : undefined,
         }
       );
     },
@@ -643,8 +685,11 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         },
         {
           signal,
+          resetTimeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS,
           onResetWorker: () =>
-            slotEpoch !== null ? terminateOcrWorkerIfEpoch(slotEpoch) : undefined,
+            slotEpoch !== null
+              ? terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS })
+              : undefined,
         }
       );
     },
@@ -680,8 +725,11 @@ export function createDefaultVisualEngineAdapter(): VisualEngineAdapter {
         },
         {
           signal,
+          resetTimeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS,
           onResetWorker: () =>
-            slotEpoch !== null ? terminateOcrWorkerIfEpoch(slotEpoch) : undefined,
+            slotEpoch !== null
+              ? terminateOcrWorkerIfEpoch(slotEpoch, { timeoutMs: GATEWAY_OCR_RESET_TIMEOUT_MS })
+              : undefined,
         }
       );
     },
@@ -1251,7 +1299,8 @@ async function evaluateResidualOcr(params: {
 
 function raceWithTimeoutAndAbort<T>(
   promise: Promise<T>,
-  timeoutMs: number,
+  remainingTimeoutMs: number,
+  totalTimeoutMs: number,
   externalSignal: AbortSignal | undefined,
   internalController: AbortController
 ): Promise<T> {
@@ -1275,6 +1324,17 @@ function raceWithTimeoutAndAbort<T>(
       onAbort();
       return;
     }
+
+    if (remainingTimeoutMs <= 0) {
+      settled = true;
+      cleanup();
+      internalController.abort();
+      reject(
+        new Error(`PROCESSING_TIMEOUT: Observation exceeded timeout limit (${totalTimeoutMs} ms).`)
+      );
+      return;
+    }
+
     if (externalSignal) externalSignal.addEventListener('abort', onAbort, { once: true });
 
     timer = setTimeout(() => {
@@ -1282,8 +1342,10 @@ function raceWithTimeoutAndAbort<T>(
       settled = true;
       cleanup();
       internalController.abort();
-      reject(new Error(`PROCESSING_TIMEOUT: Observation exceeded timeout limit (${timeoutMs} ms).`));
-    }, timeoutMs);
+      reject(
+        new Error(`PROCESSING_TIMEOUT: Observation exceeded timeout limit (${totalTimeoutMs} ms).`)
+      );
+    }, remainingTimeoutMs);
 
     promise.then(
       (val) => {
@@ -1426,6 +1488,9 @@ export async function processUnifiedObservation(
 
     const { policySnapshot } = validation;
     const timeoutMs = input.timeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS;
+    // R4-4 / F-04: Single shared deadline enforced cumulatively across ALL stages.
+    const deadlineMs = startMs + timeoutMs;
+    const getRemainingMs = () => Math.max(0, Math.round(deadlineMs - nowMs()));
 
     onProgress?.({ stage: 'processing_channels', label: 'Running visual & accessibility privacy engines' });
 
@@ -1461,6 +1526,7 @@ export async function processUnifiedObservation(
             })
           ),
         ]),
+        getRemainingMs(),
         timeoutMs,
         input.signal,
         runController
@@ -1788,24 +1854,98 @@ export async function processUnifiedObservation(
       });
     }
 
-    // Strict R3 sanitized PNG & dimension validation BEFORE publishing or running residual OCR
-    const blobOk =
+    // Strict R3 + R4-2 + R4-3 sanitized PNG decompression & Blob/DataURL byte-equality validation
+    const blobMetaOk =
       typeof Blob !== 'undefined' &&
       visRes.sanitizedBlob instanceof Blob &&
       visRes.sanitizedBlob.size > 0 &&
       visRes.sanitizedBlob.size <= MAX_SANITIZED_PNG_BYTES &&
       (visRes.sanitizedBlob.type === '' || visRes.sanitizedBlob.type === 'image/png');
-    const pngValidation = validateSanitizedPngDataUrl(
-      visRes.sanitizedDataUrl,
-      visRes.imageWidth,
-      visRes.imageHeight
-    );
-    if (!blobOk || !pngValidation.ok) {
-      const reason = !blobOk
-        ? 'Sanitized image blob was missing, oversized, or used an invalid MIME type.'
-        : !pngValidation.ok
-          ? pngValidation.reason
-          : 'Sanitized image validation failed.';
+
+    if (!blobMetaOk) {
+      return buildBlocked({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        policyVersion: safePolicyVersion,
+        policyFingerprint: policySnapshot.fingerprint,
+        generationId,
+        status: 'FAILED',
+        startMs,
+        visualVerification,
+        accessibilityVerification,
+        combinedDetectionMetadata,
+        rawChannelNotesToAudit,
+        error: {
+          code: 'INVALID_SANITIZED_IMAGE',
+          channel: 'visual',
+          message: getGatewayFailureMessage(
+            'INVALID_SANITIZED_IMAGE',
+            'visual',
+            'Sanitized image blob was missing, oversized, or used an invalid MIME type.'
+          ),
+        },
+      });
+    }
+
+    let pngValidation: Awaited<ReturnType<typeof validateSanitizedPngDataUrlAsync>>;
+    let blobBytes: Uint8Array;
+    try {
+      const checked = await raceWithTimeoutAndAbort(
+        Promise.all([
+          validateSanitizedPngDataUrlAsync(
+            visRes.sanitizedDataUrl,
+            visRes.imageWidth,
+            visRes.imageHeight
+          ),
+          visRes.sanitizedBlob.arrayBuffer().then((buf) => new Uint8Array(buf)),
+        ]),
+        getRemainingMs(),
+        timeoutMs,
+        input.signal,
+        runController
+      );
+      pngValidation = checked[0];
+      blobBytes = checked[1];
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.startsWith('PROCESSING_TIMEOUT:') || msg.startsWith('PROCESSING_CANCELLED:')) {
+        registry.invalidateSessionIfCurrent(safeSessionId, generationId);
+        triggerWorkerReset();
+      }
+      const classified = classifyControlError(err, 'visual', workerResetTriggered);
+      return buildBlocked({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        policyVersion: safePolicyVersion,
+        policyFingerprint: policySnapshot.fingerprint,
+        generationId,
+        status: 'FAILED',
+        startMs,
+        visualVerification,
+        accessibilityVerification,
+        combinedDetectionMetadata,
+        rawChannelNotesToAudit,
+        error:
+          classified.code === 'UNEXPECTED_GATEWAY_ERROR'
+            ? {
+                code: 'INVALID_SANITIZED_IMAGE',
+                channel: 'visual',
+                message: getGatewayFailureMessage(
+                  'INVALID_SANITIZED_IMAGE',
+                  'visual',
+                  'Sanitized image verification could not be completed.'
+                ),
+              }
+            : classified,
+      });
+    }
+
+    if (!pngValidation.ok || !byteArraysEqual(blobBytes, pngValidation.bytes)) {
+      const reason = !pngValidation.ok
+        ? pngValidation.reason
+        : 'Sanitized image Blob bytes do not match the validated PNG data URI.';
       return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
@@ -1827,12 +1967,15 @@ export async function processUnifiedObservation(
       });
     }
 
+    // Derive the published Blob strictly from the validated PNG bytes (never pass through untrusted adapter Blob).
+    const canonicalPngBytes = new Uint8Array(pngValidation.bytes.byteLength);
+    canonicalPngBytes.set(pngValidation.bytes);
     const sanitizedImage: SanitizedImageOutput = {
       width: pngValidation.width,
       height: pngValidation.height,
       mimeType: 'image/png',
       dataUrl: visRes.sanitizedDataUrl,
-      blob: visRes.sanitizedBlob,
+      blob: new Blob([canonicalPngBytes], { type: 'image/png' }),
     };
 
     // Post-redaction second OCR + residual sensitive text detection on sanitized PNG
@@ -1855,16 +1998,19 @@ export async function processUnifiedObservation(
           },
           runController.signal
         ),
+        getRemainingMs(),
         timeoutMs,
         input.signal,
         runController
       );
     } catch (err) {
-      const classified = classifyControlError(err, 'residual_ocr', workerResetTriggered);
-      if (classified.code === 'PROCESSING_TIMEOUT' || classified.code === 'PROCESSING_CANCELLED') {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.startsWith('PROCESSING_TIMEOUT:') || msg.startsWith('PROCESSING_CANCELLED:')) {
         registry.invalidateSessionIfCurrent(safeSessionId, generationId);
+        // R4-6 / F-06: Trigger worker reset BEFORE classifying so message accurately reflects reset state.
         triggerWorkerReset();
       }
+      const classified = classifyControlError(err, 'residual_ocr', workerResetTriggered);
       return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
@@ -1922,16 +2068,19 @@ export async function processUnifiedObservation(
             : undefined,
           signal: runController.signal,
         }),
+        getRemainingMs(),
         timeoutMs,
         input.signal,
         runController
       );
     } catch (err) {
-      const classified = classifyControlError(err, 'residual_ocr', workerResetTriggered);
-      if (classified.code === 'PROCESSING_TIMEOUT' || classified.code === 'PROCESSING_CANCELLED') {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.startsWith('PROCESSING_TIMEOUT:') || msg.startsWith('PROCESSING_CANCELLED:')) {
         registry.invalidateSessionIfCurrent(safeSessionId, generationId);
+        // R4-6 / F-06: Trigger worker reset BEFORE classifying so message accurately reflects reset state.
         triggerWorkerReset();
       }
+      const classified = classifyControlError(err, 'residual_ocr', workerResetTriggered);
       return buildBlocked({
         sessionId: safeSessionId,
         observationId: safeObservationId,
@@ -2096,11 +2245,13 @@ export async function processUnifiedObservation(
       rawChannelNotesToAudit,
     });
   } catch (err) {
-    const errorMeta = classifyControlError(err, 'gateway', workerResetTriggered);
-    if (errorMeta.code === 'PROCESSING_TIMEOUT' || errorMeta.code === 'PROCESSING_CANCELLED') {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.startsWith('PROCESSING_TIMEOUT:') || msg.startsWith('PROCESSING_CANCELLED:')) {
       registry.invalidateSessionIfCurrent(safeSessionId, generationId);
+      // R4-6 / F-06: Trigger worker reset BEFORE classifying so message accurately reflects reset state.
       triggerWorkerReset();
     }
+    const errorMeta = classifyControlError(err, 'gateway', workerResetTriggered);
     onProgress?.({ stage: 'blocked', label: errorMeta.message });
     return buildBlocked({
       sessionId: safeSessionId,

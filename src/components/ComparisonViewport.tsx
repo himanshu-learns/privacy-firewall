@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { AlertTriangle, Eye, EyeOff, Lock, ScanLine } from 'lucide-react';
 import {
   getVerificationStatusCopy,
+  isSafePngDataUriFormat,
+  isValidImageDimension,
   resolveVerificationStatus,
   stripStatusPrefix,
   type EngineProcessingResult,
@@ -246,7 +248,11 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
               </div>
 
               <div className="relative rounded-md border border-[#1E2936] bg-[#070A0E] overflow-hidden">
-                {result?.sanitizedDataUrl && result.verified ? (
+                {result?.sanitizedDataUrl &&
+                result.verified &&
+                isValidImageDimension(result.imageWidth) &&
+                isValidImageDimension(result.imageHeight) &&
+                isSafePngDataUriFormat(result.sanitizedDataUrl) ? (
                   <img
                     src={result.sanitizedDataUrl}
                     alt="Sanitized screenshot with opaque black redaction masks"
