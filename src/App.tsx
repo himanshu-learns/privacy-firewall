@@ -1,7 +1,8 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Download, Menu, RotateCcw } from 'lucide-react';
 import {
   canExportSanitizedResult,
+  canExportSanitizedResultAsync,
   DEFAULT_PRIVACY_POLICY,
   evaluateAndRedactImage,
   loadImageFileToMemory,
@@ -331,7 +332,7 @@ export default function App() {
   }, [invalidateSanitizedResult, isProcessing, policy, runEngineOnPayload, sourceImage]);
 
   const snapshot = generationTrackerRef.current.getSnapshot();
-  const canExport = canExportSanitizedResult({
+  const canExportSync = canExportSanitizedResult({
     isProcessing,
     pipelineStatus,
     result,
@@ -339,28 +340,78 @@ export default function App() {
     resultGenerationId,
   });
 
-  const handleExportPng = useCallback(() => {
-    const currentSnapshot = generationTrackerRef.current.getSnapshot();
-    const stillEligible = canExportSanitizedResult({
+  const [isExportAsyncVerified, setIsExportAsyncVerified] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setIsExportAsyncVerified(false);
+    if (!canExportSync) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const activeGen = generationTrackerRef.current.getSnapshot().activeGenerationId;
+    void canExportSanitizedResultAsync({
       isProcessing,
       pipelineStatus,
       result,
-      activeGenerationId: currentSnapshot.activeGenerationId,
+      activeGenerationId: activeGen,
       resultGenerationId,
-    });
-    if (!stillEligible || !result?.sanitizedBlob) return;
+    })
+      .then((ok) => {
+        if (!cancelled) setIsExportAsyncVerified(ok);
+      })
+      .catch(() => {
+        if (!cancelled) setIsExportAsyncVerified(false);
+      });
 
-    const url = URL.createObjectURL(result.sanitizedBlob);
-    const link = document.createElement('a');
-    const baseName = sourceImage?.fileName
-      ? sourceImage.fileName.replace(/\.(png|jpe?g)$/i, '')
-      : 'screenshot';
-    link.href = url;
-    link.download = `${baseName}-sanitized.png`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    return () => {
+      cancelled = true;
+    };
+  }, [canExportSync, isProcessing, pipelineStatus, result, resultGenerationId]);
+
+  const canExport = canExportSync && isExportAsyncVerified;
+
+  const handleExportPng = useCallback(() => {
+    const startSnapshot = generationTrackerRef.current.getSnapshot();
+    const targetResult = result;
+    const targetGenerationId = resultGenerationId;
+    const targetFileName = sourceImage?.fileName;
+    if (!targetResult?.sanitizedBlob) return;
+
+    void (async () => {
+      const stillEligible = await canExportSanitizedResultAsync({
+        isProcessing,
+        pipelineStatus,
+        result: targetResult,
+        activeGenerationId: startSnapshot.activeGenerationId,
+        resultGenerationId: targetGenerationId,
+      });
+      if (!stillEligible || !targetResult.sanitizedBlob) return;
+
+      // Re-verify generation freshness after async PNG validation completes.
+      const postSnapshot = generationTrackerRef.current.getSnapshot();
+      if (
+        postSnapshot.activeGenerationId !== startSnapshot.activeGenerationId ||
+        targetGenerationId === null ||
+        postSnapshot.activeGenerationId !== targetGenerationId
+      ) {
+        return;
+      }
+
+      const url = URL.createObjectURL(targetResult.sanitizedBlob);
+      const link = document.createElement('a');
+      const baseName = targetFileName
+        ? targetFileName.replace(/\.(png|jpe?g)$/i, '')
+        : 'screenshot';
+      link.href = url;
+      link.download = `${baseName}-sanitized.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    })();
   }, [isProcessing, pipelineStatus, result, resultGenerationId, sourceImage]);
 
   const currentNavLabel =

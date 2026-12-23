@@ -52,10 +52,76 @@ const SENSITIVE_SIBLING_TOKEN_REGEX =
   /^(?:pass(?:wd|word|phrase)?|pwd|key|tok(?:en)?|auth|cred(?:s|ential)?|val(?:ue)?|secret|bearer|otp|pin|cvv|ssn)\d*$/i;
 
 const COMPOUND_SENSITIVE_TOKEN_REGEX =
-  /(?:pass(?:word|wd|phrase)|^(?:my|user|admin|session|login|card|csrf|app|api|auth|cred|client|server|priv|private|pub|public|tmp|temp|dev|prod|test|old|new|raw|enc|sec|sub|alt|bak|backup)(?:pass|passwd|pwd|key|tok|token|auth|cred|creds|val|value|otp|pin|cvv|ssn)\d*$|(?:key|token|tok|pass|pwd|cred|auth|otp|pin|cvv|ssn)(?:val|value|key|tok|token|pass|pwd|auth|cred|otp|pin|cvv|ssn)\d*$)/i;
+  /(?:pass(?:word|wd|phrase)|^(?:my|user|admin|session|login|card|csrf|db|access|app|api|auth|cred|client|server|priv|private|pub|public|tmp|temp|dev|prod|test|old|new|raw|enc|sec|sub|alt|bak|backup)(?:pass|passwd|pwd|key|tok|token|auth|cred|creds|otp|pin|cvv|ssn)\d*$|(?:key|token|tok|pass|pwd|cred|creds|auth|otp|pin|cvv|ssn)(?:val|value|key|tok|token|pass|pwd|auth|cred|creds|otp|pin|cvv|ssn)\d*$)/i;
 
 const DIGIT_ADJACENT_SENSITIVE_TOKEN_REGEX =
-  /^(?:token|tok|passwd|password|passphrase|pwd|pass|otp|cvv|ssn|pin|apikey|bearer|secret|key|credential|creds)$/i;
+  /^(?:token|tok|passwd|password|passphrase|pwd|pass|otp|cvv|ssn|pin|apikey|bearer|secret|key|auth|cred|credential|creds)$/i;
+
+const CREDENTIAL_OWNER_PREFIXES: ReadonlySet<string> = new Set([
+  'my',
+  'user',
+  'admin',
+  'session',
+  'login',
+  'card',
+  'csrf',
+  'db',
+  'access',
+  'app',
+  'api',
+  'auth',
+  'cred',
+  'client',
+  'server',
+  'priv',
+  'private',
+  'secret',
+  'oauth',
+  'jwt',
+]);
+
+const SHORT_SENSITIVE_NOUNS: ReadonlySet<string> = new Set([
+  'pass',
+  'passwd',
+  'password',
+  'passphrase',
+  'pwd',
+  'tok',
+  'token',
+  'key',
+  'auth',
+  'cred',
+  'creds',
+  'credential',
+  'otp',
+  'pin',
+  'cvv',
+  'ssn',
+]);
+
+const NON_SECRET_KEY_PREFIXES: ReadonlySet<string> = new Set([
+  'primary',
+  'foreign',
+  'cache',
+  'sort',
+  'partition',
+  'index',
+  'hash',
+  'bucket',
+  'lookup',
+  'object',
+  'group',
+  'row',
+  'node',
+  'item',
+  'composite',
+  'surrogate',
+  'natural',
+  'unique',
+  'cluster',
+  'join',
+  'merge',
+]);
 
 const BENIGN_EXEMPT_WORDS: ReadonlySet<string> = new Set([
   'secretary',
@@ -89,16 +155,21 @@ function splitCamelTokens(segment: string): string[] {
  *   co-occurring camelCase/compound token such as `secretaryKey` or `cupbearer-authkey`,
  *   no preceding pure-numeric segment such as `99-secretary`, and no adjacent numeric suffix
  *   unless it is a plausible 4-digit year `^(?:19\d{2}|20\d{2})$` such as `secretary-2026`).
- * - Rejects camelCase/concatenated credential+digit tokens across all segments such as
- *   `userToken1`, `myToken99`, `sessionToken1`, `csrfToken1`, `sessionKey99`, `myPass123`,
- *   `adminPwd1`, `userPin99`, `loginOtp1`, `cardCvv1`, `mySsn1`.
+ * - Rejects camelCase/concatenated credential compounds with or without digits across segments
+ *   (e.g. `userToken`, `myToken`, `sessionToken`, `csrfToken`, `sessionKey`, `userKey`,
+ *   `myPass`, `adminPwd`, `userPin`, `loginOtp`, `cardCvv`, `mySsn`, `dbCreds`, `apiAuth`,
+ *   `clientAuth`, `accessKey`, `authKey`, `userPassphrase`, `apiAuth1`, `sessionAuth99`)
+ *   and delimiter-separated credential-owner/noun pairs (e.g. `my_pass_123`, `my_tok_99`,
+ *   `user_key_99`).
  * - Preserves `secretary-notes-1`, `secretariat-doc-2`, `cupbearer-id`, `mySecretaryNotes`,
- *   `office-secretary-roster`, `secretary-meeting-2026`, and `secretary-2026`.
+ *   `office-secretary-roster`, `secretary-meeting-2026`, `secretary-annual-report-2026`,
+ *   `secretary-2026`, `secretary-1999`, `primaryKey1`, `foreignKey2`, `cacheKey1`, and `sortKey2`.
  *
- * Known heuristic limitations:
- * - Short opaque identifiers (< 16 chars) or unusual lowercase concatenations without known
- *   credential keywords/prefixes/case boundaries cannot be reliably distinguished from ordinary
- *   slugs; callers should always pass opaque non-sensitive IDs (such as UUIDs).
+ * Known heuristic limitations (explicitly documented):
+ * - Short opaque identifiers (< 16 chars) without known prefixes, keywords, or case boundaries
+ *   cannot be reliably distinguished from harmless slugs.
+ * - Unusual lowercase-only concatenations or non-dictionary credential owner prefixes may not
+ *   be detected; callers should always pass opaque non-sensitive identifiers (such as UUIDs).
  */
 function hasConcatenatedSecretKeyword(value: string): boolean {
   if (ALWAYS_SECRET_CONCAT_REGEX.test(value)) return true;
@@ -116,12 +187,39 @@ function hasConcatenatedSecretKeyword(value: string): boolean {
     const lowerSeg = seg.toLowerCase();
     const tokens = tokensPerSegment[i];
 
+    // Check compound credential tokens directly (catches camelCase/concatenated forms
+    // with or without digits such as `userToken`, `myPass`, `dbCreds`, `apiAuth1`, `authKey`).
+    if (COMPOUND_SENSITIVE_TOKEN_REGEX.test(lowerSeg)) {
+      return true;
+    }
+
+    // Check adjacent delimiter-separated owner+sensitive-noun pairs (e.g. `my_pass_123`,
+    // `my_tok_99`, `user_key_99`) without flagging schema terms like `primary-key-1`.
+    if (i + 1 < segments.length) {
+      const nextLower = segments[i + 1].toLowerCase();
+      if (CREDENTIAL_OWNER_PREFIXES.has(lowerSeg) && SHORT_SENSITIVE_NOUNS.has(nextLower)) {
+        return true;
+      }
+    }
+
     // Check strong credential/PII tokens paired with digits in camelCase/concatenated segments
     // (e.g. `userToken1`, `myToken99`, `sessionKey99`, `myPass123`, `adminPwd1`, `userPin99`,
-    // `loginOtp1`, `cardCvv1`, `mySsn1`) without flagging unrelated words (`compass123`, `monkey99`).
+    // `loginOtp1`, `cardCvv1`, `mySsn1`) without flagging unrelated words (`compass123`, `monkey99`)
+    // or standard schema/index key names (`primaryKey1`, `foreignKey2`, `cacheKey1`, `sortKey2`).
     for (let t = 0; t < tokens.length; t++) {
       const tok = tokens[t];
       if (!DIGIT_ADJACENT_SENSITIVE_TOKEN_REGEX.test(tok)) continue;
+
+      if (tok === 'key' && t > 0) {
+        const otherAlphaTokens = tokens.filter((other, idx) => idx !== t && /[a-z]/.test(other));
+        const allOtherAlphaAreNonSecretKeyPrefixes =
+          otherAlphaTokens.length > 0 &&
+          otherAlphaTokens.every((other) => NON_SECRET_KEY_PREFIXES.has(other));
+        if (allOtherAlphaAreNonSecretKeyPrefixes && !hasSensitiveCompanionOutsideKeyToken(tokens, t)) {
+          continue;
+        }
+      }
+
       const prevIsDigits = t > 0 && /^\d+$/.test(tokens[t - 1]);
       const nextIsDigits = t + 1 < tokens.length && /^\d+$/.test(tokens[t + 1]);
       const hasOtherAlphaToken = tokens.some((other, idx) => idx !== t && /[a-z]/.test(other));
@@ -150,9 +248,21 @@ function hasConcatenatedSecretKeyword(value: string): boolean {
       const hasDigitInSeg = /\d/.test(seg);
       const prevIsPureNumber = i - 1 >= 0 && /^\d+$/.test(segments[i - 1]);
       const nextSeg = i + 1 < segments.length ? segments[i + 1] : '';
-      const nextIsDisallowedNumber =
-        nextSeg !== '' && /^\d+$/.test(nextSeg) && !PLAUSIBLE_YEAR_SEGMENT_REGEX.test(nextSeg);
-      if (hasDigitInSeg || prevIsPureNumber || nextIsDisallowedNumber || hasSensitiveCompanionAnywhere) {
+      const nextIsPureNumber = nextSeg !== '' && /^\d+$/.test(nextSeg);
+      const nextIsYear = nextIsPureNumber && PLAUSIBLE_YEAR_SEGMENT_REGEX.test(nextSeg);
+      const nextIsDisallowedNumber = nextIsPureNumber && !nextIsYear;
+      const yearFollowedByNonYearNumber =
+        nextIsYear &&
+        i + 2 < segments.length &&
+        /^\d+$/.test(segments[i + 2]) &&
+        !PLAUSIBLE_YEAR_SEGMENT_REGEX.test(segments[i + 2]);
+      if (
+        hasDigitInSeg ||
+        prevIsPureNumber ||
+        nextIsDisallowedNumber ||
+        yearFollowedByNonYearNumber ||
+        hasSensitiveCompanionAnywhere
+      ) {
         return true;
       }
     }
@@ -173,15 +283,31 @@ function hasConcatenatedSecretKeyword(value: string): boolean {
       const hasDigitInSeg = /\d/.test(seg);
       const prevIsPureNumber = i - 1 >= 0 && /^\d+$/.test(segments[i - 1]);
       const nextSeg = i + 1 < segments.length ? segments[i + 1] : '';
-      const nextIsDisallowedNumber =
-        nextSeg !== '' && /^\d+$/.test(nextSeg) && !PLAUSIBLE_YEAR_SEGMENT_REGEX.test(nextSeg);
-      if (hasDigitInSeg || prevIsPureNumber || nextIsDisallowedNumber || hasSensitiveCompanionAnywhere) {
+      const nextIsPureNumber = nextSeg !== '' && /^\d+$/.test(nextSeg);
+      const nextIsYear = nextIsPureNumber && PLAUSIBLE_YEAR_SEGMENT_REGEX.test(nextSeg);
+      const nextIsDisallowedNumber = nextIsPureNumber && !nextIsYear;
+      const yearFollowedByNonYearNumber =
+        nextIsYear &&
+        i + 2 < segments.length &&
+        /^\d+$/.test(segments[i + 2]) &&
+        !PLAUSIBLE_YEAR_SEGMENT_REGEX.test(segments[i + 2]);
+      if (
+        hasDigitInSeg ||
+        prevIsPureNumber ||
+        nextIsDisallowedNumber ||
+        yearFollowedByNonYearNumber ||
+        hasSensitiveCompanionAnywhere
+      ) {
         return true;
       }
     }
   }
 
   return false;
+}
+
+function hasSensitiveCompanionOutsideKeyToken(tokens: string[], keyIndex: number): boolean {
+  return tokens.some((tok, idx) => idx !== keyIndex && isSensitiveCompanionToken(tok));
 }
 const LONG_OPAQUE_RUN_REGEX = /[A-Za-z0-9]{28,}/;
 const SEPARATOR_HEX_RUN_REGEX = /^[0-9a-f]{20,}$/i;
@@ -210,8 +336,18 @@ function computeShannonEntropy(str: string): number {
  *   (e.g. short alphanumeric session slugs) cannot be reliably distinguished from valid IDs.
  * - Callers should always pass opaque, non-sensitive identifiers (such as UUIDs).
  */
+const STRICT_LOWERCASE_YEAR_SUFFIX_SLUG_REGEX =
+  /^[a-z]+(?:[-_.:][a-z]+)*[-_.:](?:19\d{2}|20\d{2})$/;
+const TRAILING_PLAUSIBLE_YEAR_REGEX = /[-_.:](?:19\d{2}|20\d{2})$/;
+
 function hasHighEntropySecretPattern(value: string): boolean {
-  const compact = value.replace(/[._:-]/g, '');
+  // Strip a single trailing plausible 4-digit year segment ONLY on strictly lowercase
+  // word-separated labels (e.g. `secretary-annual-report-2026`), preserving entropy checks
+  // on mixed-case tokens, hex blobs, and strings with any other digits.
+  const valueForEntropy = STRICT_LOWERCASE_YEAR_SUFFIX_SLUG_REGEX.test(value)
+    ? value.replace(TRAILING_PLAUSIBLE_YEAR_REGEX, '')
+    : value;
+  const compact = valueForEntropy.replace(/[._:-]/g, '');
   if (compact.length < 16) return false;
   if (SEPARATOR_HEX_RUN_REGEX.test(compact)) return true;
 
@@ -309,7 +445,10 @@ export function validateSafeIdentifier(
         message: `Observation ${fieldName} was rejected because it resembles sensitive or credential data.`,
       };
     }
-    const sensitiveSpans = detectSensitiveTextSpans(value, { contextHint: '' });
+    const textForSpanCheck = STRICT_LOWERCASE_YEAR_SUFFIX_SLUG_REGEX.test(value)
+      ? value.replace(TRAILING_PLAUSIBLE_YEAR_REGEX, '')
+      : value;
+    const sensitiveSpans = detectSensitiveTextSpans(textForSpanCheck, { contextHint: '' });
     if (sensitiveSpans.length > 0) {
       return {
         ok: false,

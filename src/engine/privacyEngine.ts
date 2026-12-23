@@ -320,6 +320,22 @@ export function hasActiveOcrWorkerOrInit(expectedEpoch?: number): boolean {
   return currentWorkerInstance !== null || sharedWorkerPromise !== null;
 }
 
+/**
+ * Selects the prior-epoch reset promise to await before initializing a new worker (R4.2-AUD-04).
+ * When the prior epoch has already been quarantined after timing out, returns `null` so
+ * subsequent epochs do not repeatedly wait for the known-hung termination task.
+ */
+export function selectPriorResetToAwait(
+  priorEpoch: number,
+  resetsByEpoch: ReadonlyMap<number, Promise<void>>,
+  quarantinedEpochSet: ReadonlySet<number>
+): Promise<void> | null {
+  if (quarantinedEpochSet.has(priorEpoch)) {
+    return null;
+  }
+  return resetsByEpoch.get(priorEpoch) ?? null;
+}
+
 async function getLocalOcrWorker(
   expectedEpoch: number,
   options?: { signal?: AbortSignal; initTimeoutMs?: number }
@@ -339,7 +355,11 @@ async function getLocalOcrWorker(
   if (expectedEpoch !== workerEpoch || quarantinedEpochs.has(expectedEpoch)) {
     throw new Error('PROCESSING_CANCELLED: OCR worker was reset before initialization completed.');
   }
-  const priorReset = activeResetsByEpoch.get(expectedEpoch - 1);
+  const priorReset = selectPriorResetToAwait(
+    expectedEpoch - 1,
+    activeResetsByEpoch,
+    quarantinedEpochs
+  );
   if (priorReset) {
     const remainingBeforeReset = getRemainingInitMs();
     if (remainingBeforeReset <= 0) {
@@ -507,7 +527,9 @@ export async function terminateOcrWorker(options?: {
   activeProgressEpoch = -1;
   workerState = options?.markTimedOut ? 'timed_out' : 'resetting';
 
-  const priorResets = Array.from(activeResetsByEpoch.values());
+  const priorResets = Array.from(activeResetsByEpoch.entries())
+    .filter(([epoch]) => !quarantinedEpochs.has(epoch))
+    .map(([, task]) => task);
 
   const resetTask = (async () => {
     if (priorResets.length > 0) {
