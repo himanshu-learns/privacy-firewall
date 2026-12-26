@@ -1,3 +1,10 @@
 export * from './types';
-export * from './modelDispatch';
-export * from './syntheticCuaAdapter';
+export { InMemoryModelDispatchSink } from './modelDispatch';
+export {
+  buildCleanSyntheticTree,
+  buildSyntheticScenarioEnvelope,
+  SYNTHETIC_CUA_SCENARIOS,
+  SyntheticCuaAdapter,
+  type SyntheticCuaScenarioId,
+  type SyntheticCuaScenarioMeta,
+} from './syntheticCuaAdapter';

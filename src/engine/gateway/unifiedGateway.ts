@@ -528,6 +528,8 @@ function getGatewayFailureMessage(
       return fallback ?? 'Sanitized image failed strict PNG integrity or dimension validation; export is blocked.';
     case 'ACCESSIBILITY_NOT_VERIFIED':
       return 'Accessibility Privacy Engine did not verify the tree; entire observation is blocked.';
+    case 'UNINSPECTABLE_UNKNOWN_FIELDS':
+      return 'Accessibility tree contains unclassified unknown fields that require manual review; observation withheld and dispatch blocked.';
     case 'METADATA_LEAK_DETECTED':
       return 'Gateway metadata privacy verification failed; channel metadata withheld and export blocked.';
     default:

@@ -26,10 +26,13 @@ export type CuaAdapterConnectionState =
 export type CuaFailureReasonCode =
   | GatewayFailureReasonCode
   | 'ADAPTER_DISPOSED'
+  | 'SESSION_ALREADY_ACTIVE'
   | 'SESSION_NOT_ACTIVE'
   | 'SESSION_TERMINATED'
   | 'UUID_GENERATION_FAILED'
   | 'CROSS_SESSION_MISMATCH'
+  | 'DUPLICATE_OBSERVATION_ID'
+  | 'OBSERVATION_LIMIT_REACHED'
   | 'INVALID_CAPTURE_ENVELOPE'
   | 'INVALID_DISPATCH_CAPABILITY'
   | 'DISPATCH_REJECTED'
@@ -53,6 +56,8 @@ export interface CuaSafeError {
 export interface CuaChannelCapture<TPayload> {
   readonly sessionId: string;
   readonly observationId: string;
+  /** Logical capture timestamp identifying the same observation across channels. */
+  readonly capturedAt: string;
   readonly payload: TPayload;
 }
 
@@ -110,11 +115,12 @@ export interface CuaDispatchOutcome {
 }
 
 /**
- * Provider-neutral in-memory sink contract for synthetic model-dispatch testing.
- * Phase 1 has no real LLM connection or network transport.
+ * Provider-neutral synchronous in-memory sink contract for synthetic Phase 1.1
+ * dispatch testing. External asynchronous model transports require a separate
+ * Phase 2 transactional authorization design.
  */
 export interface CuaModelDispatchSink {
-  dispatch(observation: SanitizedModelObservation): Promise<void> | void;
+  dispatch(observation: SanitizedModelObservation): void;
 }
 
 export interface CuaObservationOutcome {
@@ -155,6 +161,8 @@ export interface CuaAuditEntry {
 export interface CuaAdapterOptions {
   readonly onProgress?: (update: GatewayProgressUpdate) => void;
   readonly onAudit?: (entry: CuaAuditEntry) => void;
+  /** Maximum distinct observationIds tracked per active session before fail-closed rejection. */
+  readonly maxObservationsPerSession?: number;
 }
 
 /**
@@ -178,7 +186,7 @@ export interface CuaAdapter {
     result: UnifiedObservationResult | null,
     sink: CuaModelDispatchSink,
     options?: { signal?: AbortSignal }
-  ): Promise<CuaDispatchOutcome>;
+  ): CuaDispatchOutcome;
   processAndDispatch(
     envelope: CuaCaptureEnvelope,
     sink: CuaModelDispatchSink
