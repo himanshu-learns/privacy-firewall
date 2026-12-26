@@ -498,7 +498,11 @@ test('R4.2-AUD-04: selectPriorResetToAwait skips quarantined epochs and preserve
     privacyEngineSrc,
     /selectPriorResetToAwait\(\s*expectedEpoch - 1,\s*activeResetsByEpoch,\s*quarantinedEpochs\s*\)/
   );
-  assert.match(privacyEngineSrc, /\.filter\(\(\[epoch\]\) => !quarantinedEpochs\.has\(epoch\)\)/);
+  assert.match(privacyEngineSrc, /\.filter\(\(\[epoch\]\) => !quarantinedEpochSet\.has\(epoch\)\)/);
+  assert.match(
+    privacyEngineSrc,
+    /selectNonQuarantinedPendingResets\(activeResetsByEpoch,\s*quarantinedEpochs\)/
+  );
 
   // Scenario 6: epoch isolation via SessionGenerationRegistry stays intact
   const registry = new SessionGenerationRegistry();

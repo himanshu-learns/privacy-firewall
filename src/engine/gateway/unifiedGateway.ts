@@ -73,10 +73,10 @@ interface VerifiedImageRecord {
   readonly blob: Blob;
   readonly blobSize: number;
   readonly blobType: 'image/png';
-  readonly canonicalBytes: Uint8Array;
 }
 
 interface VerifiedResultRecord {
+  readonly registry: SessionGenerationRegistry;
   readonly sessionId: string;
   readonly observationId: string;
   readonly capturedAt: string;
@@ -87,10 +87,135 @@ interface VerifiedResultRecord {
   readonly sanitizedAccessibilityTree: NonNullable<
     UnifiedObservationResult['sanitizedAccessibilityTree']
   >;
+  readonly combinedDetectionMetadata: UnifiedObservationResult['combinedDetectionMetadata'];
+  readonly visualVerification: UnifiedObservationResult['visualVerification'];
+  readonly accessibilityVerification: UnifiedObservationResult['accessibilityVerification'];
+  readonly residualOcrVerification: UnifiedObservationResult['residualOcrVerification'];
 }
 
 const verifiedSanitizedImages = new WeakMap<SanitizedImageOutput, VerifiedImageRecord>();
 const verifiedUnifiedResults = new WeakMap<UnifiedObservationResult, VerifiedResultRecord>();
+
+const MAX_SNAPSHOT_DEPTH = 64;
+const MAX_SNAPSHOT_NODES = 100_000;
+
+type SnapshotOutcome<T> = { ok: true; value: T } | { ok: false; reason: string };
+
+/**
+ * Produces a recursively cloned, deeply frozen plain-data snapshot (R4.2.1-AUD-01).
+ *
+ * Security invariants:
+ * - Never invokes accessor properties (getters/setters); rejects them before reading.
+ * - Rejects cyclic references safely without throwing or issuing a capability.
+ * - Rejects unsupported mutable built-ins (Map, Set, Date, RegExp, TypedArray,
+ *   ArrayBuffer, Blob, Error, functions, symbols, bigints, class instances, Array subclasses).
+ * - Preserves zero shared mutable references with caller/adapter objects.
+ * - Uses Object.defineProperty on fresh containers so keys like '__proto__' cannot pollute prototypes.
+ */
+function createImmutableJsonSnapshot<T>(value: T): SnapshotOutcome<T> {
+  const activeAncestors = new WeakSet<object>();
+  let visitedNodes = 0;
+
+  function cloneValue(current: unknown, depth: number, allowUndefined: boolean): SnapshotOutcome<unknown> {
+    visitedNodes += 1;
+    if (visitedNodes > MAX_SNAPSHOT_NODES) {
+      return { ok: false, reason: 'snapshot node limit exceeded' };
+    }
+    if (depth > MAX_SNAPSHOT_DEPTH) {
+      return { ok: false, reason: 'snapshot nesting depth limit exceeded' };
+    }
+
+    if (current === null) {
+      return { ok: true, value: null };
+    }
+    if (current === undefined) {
+      if (allowUndefined) {
+        return { ok: true, value: undefined };
+      }
+      return { ok: false, reason: 'unexpected undefined value in snapshot' };
+    }
+
+    const t = typeof current;
+    if (t === 'boolean' || t === 'string') {
+      return { ok: true, value: current };
+    }
+    if (t === 'number') {
+      if (!Number.isFinite(current as number)) {
+        return { ok: false, reason: 'non-finite number is not permitted in snapshot' };
+      }
+      return { ok: true, value: current };
+    }
+    if (t !== 'object') {
+      return { ok: false, reason: `unsupported value type "${t}" in snapshot` };
+    }
+
+    const obj = current as object;
+    if (activeAncestors.has(obj)) {
+      return { ok: false, reason: 'cyclic reference detected in snapshot' };
+    }
+
+    activeAncestors.add(obj);
+    try {
+      if (Array.isArray(obj)) {
+        if (Object.getPrototypeOf(obj) !== Array.prototype) {
+          return { ok: false, reason: 'array subclass is not permitted in snapshot' };
+        }
+        if (Object.getOwnPropertySymbols(obj).length > 0) {
+          return { ok: false, reason: 'symbol property on array is not permitted in snapshot' };
+        }
+        const ownNames = Object.getOwnPropertyNames(obj);
+        if (ownNames.length !== obj.length + 1) {
+          // Reject sparse arrays and unexpected extra own string properties on arrays.
+          return { ok: false, reason: 'sparse array or extra array property detected in snapshot' };
+        }
+        const copy: unknown[] = new Array(obj.length);
+        for (let i = 0; i < obj.length; i += 1) {
+          const desc = Object.getOwnPropertyDescriptor(obj, i);
+          if (!desc || desc.get || desc.set) {
+            return { ok: false, reason: 'sparse element or accessor property on array detected' };
+          }
+          const clonedItem = cloneValue(desc.value, depth + 1, false);
+          if (!clonedItem.ok) return clonedItem;
+          copy[i] = clonedItem.value;
+        }
+        return { ok: true, value: Object.freeze(copy) };
+      }
+
+      if (!isStrictPlainObject(obj)) {
+        return { ok: false, reason: 'unsupported non-plain object in snapshot' };
+      }
+      if (Object.getOwnPropertySymbols(obj).length > 0) {
+        return { ok: false, reason: 'symbol property on object is not permitted in snapshot' };
+      }
+
+      const copy: Record<string, unknown> =
+        Object.getPrototypeOf(obj) === null ? Object.create(null) : {};
+      const keys = Object.getOwnPropertyNames(obj);
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (!desc || desc.get || desc.set) {
+          return { ok: false, reason: 'accessor property detected in snapshot' };
+        }
+        const clonedField = cloneValue(desc.value, depth + 1, true);
+        if (!clonedField.ok) return clonedField;
+        Object.defineProperty(copy, key, {
+          value: clonedField.value,
+          enumerable: Boolean(desc.enumerable),
+          writable: false,
+          configurable: false,
+        });
+      }
+      return { ok: true, value: Object.freeze(copy) };
+    } finally {
+      activeAncestors.delete(obj);
+    }
+  }
+
+  const out = cloneValue(value, 0, false);
+  if (!out.ok) return out;
+  return { ok: true, value: out.value as T };
+}
 
 /**
  * Read-only runtime check verifying that a `SanitizedImageOutput` object was issued
@@ -121,9 +246,9 @@ export function isGatewayVerifiedSanitizedImage(
 
 /**
  * Read-only runtime check verifying that a `UnifiedObservationResult` object was
- * produced and committed by the authoritative gateway, remains frozen, binds cleanly
- * to its issued `sanitizedImage` and metadata, and passes all verification invariants.
- * Cannot mint credentials.
+ * produced and committed by the authoritative gateway, remains deeply frozen, binds
+ * cleanly to its issued `sanitizedImage` and metadata snapshots, and passes all
+ * verification invariants. Cannot mint credentials.
  */
 export function isGatewayVerifiedResult(
   result: UnifiedObservationResult | null | undefined
@@ -141,11 +266,22 @@ export function isGatewayVerifiedResult(
   if (result.generationId !== record.generationId) return false;
   if (result.verificationStatus !== 'VERIFIED') return false;
   if (!result.verified || !result.exportable) return false;
+  if (result.sanitizedImage !== record.sanitizedImage) return false;
+  if (result.sanitizedAccessibilityTree !== record.sanitizedAccessibilityTree) return false;
+  if (result.combinedDetectionMetadata !== record.combinedDetectionMetadata) return false;
+  if (result.visualVerification !== record.visualVerification) return false;
+  if (result.accessibilityVerification !== record.accessibilityVerification) return false;
+  if (result.residualOcrVerification !== record.residualOcrVerification) return false;
+  if (!Object.isFrozen(result.sanitizedAccessibilityTree)) return false;
+  if (!Object.isFrozen(result.combinedDetectionMetadata)) return false;
+  if (!Object.isFrozen(result.residualOcrVerification)) return false;
+  if (result.visualVerification !== null && !Object.isFrozen(result.visualVerification)) return false;
+  if (result.accessibilityVerification !== null && !Object.isFrozen(result.accessibilityVerification)) {
+    return false;
+  }
   if (!result.residualOcrVerification.checked || !result.residualOcrVerification.passed) {
     return false;
   }
-  if (result.sanitizedImage !== record.sanitizedImage) return false;
-  if (result.sanitizedAccessibilityTree !== record.sanitizedAccessibilityTree) return false;
   return isGatewayVerifiedSanitizedImage(result.sanitizedImage);
 }
 
@@ -1161,6 +1297,64 @@ function summarizeAccessibilityChannel(
  *   generic, fail-closed `METADATA_LEAK_DETECTED` result.
  * - A failed observation can NEVER be turned into a verified/exportable one.
  */
+function buildSnapshotFailureResult(params: {
+  sessionId: string;
+  observationId: string;
+  capturedAt: string;
+  policyVersion: string;
+  policyFingerprint: string | null;
+  generationId: number;
+  startMs: number;
+}): UnifiedObservationResult {
+  const safeCombined = createImmutableJsonSnapshot(
+    createEmptyCombinedMetadata(
+      'Observation blocked because result payload could not be converted to an immutable snapshot.'
+    )
+  );
+  const safeResidual = createImmutableJsonSnapshot(
+    createNotRunResidualSummary('Blocked due to invalid or mutable result payload.')
+  );
+  const safeErr: SafeErrorMetadata = Object.freeze({
+    code: 'INVALID_OBSERVATION_METADATA',
+    channel: 'gateway',
+    message: getGatewayFailureMessage(
+      'INVALID_OBSERVATION_METADATA',
+      'gateway',
+      'Result payload failed immutable plain-data snapshot verification.'
+    ),
+  });
+  return Object.freeze({
+    sessionId: params.sessionId,
+    observationId: params.observationId,
+    capturedAt: params.capturedAt,
+    policyVersion: params.policyVersion,
+    policyFingerprint: params.policyFingerprint,
+    policyFingerprintVerified: false,
+    generationId: params.generationId,
+    verificationStatus: 'FAILED',
+    verified: false,
+    exportable: false,
+    sanitizedImage: null,
+    sanitizedAccessibilityTree: null,
+    combinedDetectionMetadata: safeCombined.ok
+      ? safeCombined.value
+      : Object.freeze(
+          createEmptyCombinedMetadata(
+            'Observation blocked because result payload could not be converted to an immutable snapshot.'
+          )
+        ),
+    visualVerification: null,
+    accessibilityVerification: null,
+    residualOcrVerification: safeResidual.ok
+      ? safeResidual.value
+      : Object.freeze(
+          createNotRunResidualSummary('Blocked due to invalid or mutable result payload.')
+        ),
+    processingDurationMs: Math.max(0, Math.round(nowMs() - params.startMs)),
+    safeErrorMetadata: safeErr,
+  });
+}
+
 function finalizeUnifiedResult(params: {
   sessionId: string;
   observationId: string;
@@ -1182,6 +1376,7 @@ function finalizeUnifiedResult(params: {
   safeErrorMetadata: SafeErrorMetadata | null;
   rawChannelNotesToAudit?: ReadonlyArray<string | undefined>;
   internalVerifiedImageRecord?: VerifiedImageRecord;
+  issuingRegistry?: SessionGenerationRegistry;
 }): UnifiedObservationResult {
   const safeSessionId = sanitizeIdentifierForOutput(
     params.sessionId,
@@ -1200,21 +1395,91 @@ function finalizeUnifiedResult(params: {
     FALLBACK_POLICY_VERSION
   );
 
+  // Snapshot and deeply freeze all nested payloads BEFORE auditing metadata so
+  // untrusted getters/accessors are never invoked and cycles or mutable built-ins
+  // fail closed without issuing any capability (R4.2.1-AUD-01).
+  const combinedSnap = createImmutableJsonSnapshot(params.combinedDetectionMetadata);
+  const visualSnap =
+    params.visualVerification !== null
+      ? createImmutableJsonSnapshot(params.visualVerification)
+      : ({ ok: true, value: null } as const);
+  const accessibilitySnap =
+    params.accessibilityVerification !== null
+      ? createImmutableJsonSnapshot(params.accessibilityVerification)
+      : ({ ok: true, value: null } as const);
+  const residualSnap = createImmutableJsonSnapshot(params.residualOcrVerification);
+  const errorSnap =
+    params.safeErrorMetadata !== null
+      ? createImmutableJsonSnapshot(params.safeErrorMetadata)
+      : ({ ok: true, value: null } as const);
+  const treeSnap =
+    params.sanitizedAccessibilityTree !== null
+      ? createImmutableJsonSnapshot(params.sanitizedAccessibilityTree)
+      : ({ ok: true, value: null } as const);
+
+  if (
+    !combinedSnap.ok ||
+    !visualSnap.ok ||
+    !accessibilitySnap.ok ||
+    !residualSnap.ok ||
+    !errorSnap.ok ||
+    !treeSnap.ok
+  ) {
+    return buildSnapshotFailureResult({
+      sessionId: safeSessionId,
+      observationId: safeObservationId,
+      capturedAt: safeCapturedAt,
+      policyVersion: safePolicyVersion,
+      policyFingerprint: params.policyFingerprint,
+      generationId: params.generationId,
+      startMs: params.startMs,
+    });
+  }
+
+  const frozenCombined = combinedSnap.value;
+  const frozenVisual = visualSnap.value;
+  const frozenAccessibility = accessibilitySnap.value;
+  const frozenResidual = residualSnap.value;
+  const frozenError = errorSnap.value;
+  const frozenTree = treeSnap.value;
+
   const metaAudit = verifyGatewayMetadataIsPrivacySafe({
     sessionId: safeSessionId,
     observationId: safeObservationId,
     capturedAt: safeCapturedAt,
     policyVersion: safePolicyVersion,
-    combinedDetectionMetadata: params.combinedDetectionMetadata,
-    visualNote: params.visualVerification?.safeNote,
-    accessibilityNote: params.accessibilityVerification?.safeNote,
-    residualOcrNote: params.residualOcrVerification.note,
-    safeErrorMetadata: params.safeErrorMetadata,
+    combinedDetectionMetadata: frozenCombined,
+    visualNote: frozenVisual?.safeNote,
+    accessibilityNote: frozenAccessibility?.safeNote,
+    residualOcrNote: frozenResidual.note,
+    safeErrorMetadata: frozenError,
     rawChannelNotes: params.rawChannelNotesToAudit,
   });
 
   if (!metaAudit.ok) {
-    return {
+    const withheldCombined = createImmutableJsonSnapshot(
+      createEmptyCombinedMetadata(
+        'Metadata withheld after privacy verification detected a residual sensitive pattern.'
+      )
+    );
+    const withheldVisual = frozenVisual
+      ? createImmutableJsonSnapshot({ ...frozenVisual, safeNote: WITHHELD_NOTE })
+      : ({ ok: true, value: null } as const);
+    const withheldAccessibility = frozenAccessibility
+      ? createImmutableJsonSnapshot({ ...frozenAccessibility, safeNote: WITHHELD_NOTE })
+      : ({ ok: true, value: null } as const);
+    const withheldResidual = createImmutableJsonSnapshot({
+      ...frozenResidual,
+      passed: false,
+      note: WITHHELD_NOTE,
+    });
+    const leakError: SafeErrorMetadata = Object.freeze({
+      code: 'METADATA_LEAK_DETECTED',
+      channel: 'consistency',
+      message: getGatewayFailureMessage('METADATA_LEAK_DETECTED', 'consistency'),
+    });
+
+    return Object.freeze({
       sessionId: safeSessionId,
       observationId: safeObservationId,
       capturedAt: safeCapturedAt,
@@ -1227,38 +1492,28 @@ function finalizeUnifiedResult(params: {
       exportable: false,
       sanitizedImage: null,
       sanitizedAccessibilityTree: null,
-      combinedDetectionMetadata: createEmptyCombinedMetadata(
-        'Metadata withheld after privacy verification detected a residual sensitive pattern.'
-      ),
-      visualVerification: params.visualVerification
-        ? {
-            ...params.visualVerification,
-            safeNote: WITHHELD_NOTE,
-          }
-        : null,
-      accessibilityVerification: params.accessibilityVerification
-        ? {
-            ...params.accessibilityVerification,
-            safeNote: WITHHELD_NOTE,
-          }
-        : null,
-      residualOcrVerification: {
-        ...params.residualOcrVerification,
-        passed: false,
-        note: WITHHELD_NOTE,
-      },
+      combinedDetectionMetadata: withheldCombined.ok
+        ? withheldCombined.value
+        : Object.freeze(
+            createEmptyCombinedMetadata(
+              'Metadata withheld after privacy verification detected a residual sensitive pattern.'
+            )
+          ),
+      visualVerification: withheldVisual.ok ? withheldVisual.value : null,
+      accessibilityVerification: withheldAccessibility.ok ? withheldAccessibility.value : null,
+      residualOcrVerification: withheldResidual.ok
+        ? withheldResidual.value
+        : Object.freeze({ ...frozenResidual, passed: false, note: WITHHELD_NOTE }),
       processingDurationMs: Math.max(0, Math.round(nowMs() - params.startMs)),
-      safeErrorMetadata: {
-        code: 'METADATA_LEAK_DETECTED',
-        channel: 'consistency',
-        message: getGatewayFailureMessage('METADATA_LEAK_DETECTED', 'consistency'),
-      },
-    };
+      safeErrorMetadata: leakError,
+    });
   }
 
-  // Enforce atomic invariant: unsuccessful status or unverified image capability
-  // can NEVER carry exportable outputs or receive gateway verification credentials.
+  // Enforce atomic invariant: unsuccessful status, unverified image capability,
+  // or missing issuing registry can NEVER carry exportable outputs or receive
+  // gateway verification credentials (R4.2.1-AUD-02).
   const hasValidInternalCapability =
+    params.issuingRegistry instanceof SessionGenerationRegistry &&
     params.sanitizedImage !== null &&
     params.internalVerifiedImageRecord !== undefined &&
     params.sanitizedImage.width === params.internalVerifiedImageRecord.width &&
@@ -1276,18 +1531,18 @@ function finalizeUnifiedResult(params: {
     params.policyFingerprintVerified === true &&
     typeof params.policyFingerprint === 'string' &&
     params.policyFingerprint.length > 0 &&
-    params.residualOcrVerification.checked === true &&
-    params.residualOcrVerification.passed === true &&
+    frozenResidual.checked === true &&
+    frozenResidual.passed === true &&
     hasValidInternalCapability &&
     params.sanitizedImage !== null &&
-    params.sanitizedAccessibilityTree !== null;
+    frozenTree !== null;
 
   const publishedImage = canPublish && params.sanitizedImage
     ? Object.isFrozen(params.sanitizedImage)
       ? params.sanitizedImage
       : Object.freeze(params.sanitizedImage)
     : null;
-  const publishedTree = canPublish ? params.sanitizedAccessibilityTree : null;
+  const publishedTree = canPublish ? frozenTree : null;
 
   const finalResult: UnifiedObservationResult = {
     sessionId: safeSessionId,
@@ -1302,12 +1557,12 @@ function finalizeUnifiedResult(params: {
     exportable: canPublish,
     sanitizedImage: publishedImage,
     sanitizedAccessibilityTree: publishedTree,
-    combinedDetectionMetadata: params.combinedDetectionMetadata,
-    visualVerification: params.visualVerification,
-    accessibilityVerification: params.accessibilityVerification,
-    residualOcrVerification: params.residualOcrVerification,
+    combinedDetectionMetadata: frozenCombined,
+    visualVerification: frozenVisual,
+    accessibilityVerification: frozenAccessibility,
+    residualOcrVerification: frozenResidual,
     processingDurationMs: Math.max(0, Math.round(nowMs() - params.startMs)),
-    safeErrorMetadata: canPublish ? null : params.safeErrorMetadata,
+    safeErrorMetadata: canPublish ? null : frozenError,
   };
 
   Object.freeze(finalResult);
@@ -1317,10 +1572,12 @@ function finalizeUnifiedResult(params: {
     publishedImage &&
     publishedTree &&
     params.internalVerifiedImageRecord &&
+    params.issuingRegistry instanceof SessionGenerationRegistry &&
     params.policyFingerprint
   ) {
     verifiedSanitizedImages.set(publishedImage, params.internalVerifiedImageRecord);
     verifiedUnifiedResults.set(finalResult, {
+      registry: params.issuingRegistry,
       sessionId: safeSessionId,
       observationId: safeObservationId,
       capturedAt: safeCapturedAt,
@@ -1329,6 +1586,10 @@ function finalizeUnifiedResult(params: {
       generationId: params.generationId,
       sanitizedImage: publishedImage,
       sanitizedAccessibilityTree: publishedTree,
+      combinedDetectionMetadata: frozenCombined,
+      visualVerification: frozenVisual,
+      accessibilityVerification: frozenAccessibility,
+      residualOcrVerification: frozenResidual,
     });
   }
 
@@ -2348,8 +2609,6 @@ export async function processUnifiedObservation(
     // Derive the published Blob strictly from the validated PNG bytes (never pass through untrusted adapter Blob).
     const canonicalPngBytes = new Uint8Array(pngValidation.bytes.byteLength);
     canonicalPngBytes.set(pngValidation.bytes);
-    const canonicalRecordBytes = new Uint8Array(canonicalPngBytes.byteLength);
-    canonicalRecordBytes.set(canonicalPngBytes);
     const canonicalBlob = new Blob([canonicalPngBytes], { type: 'image/png' });
     const sanitizedImage: SanitizedImageOutput = Object.freeze({
       width: pngValidation.width,
@@ -2366,7 +2625,6 @@ export async function processUnifiedObservation(
       blob: canonicalBlob,
       blobSize: canonicalBlob.size,
       blobType: 'image/png',
-      canonicalBytes: canonicalRecordBytes,
     });
 
     // Post-redaction second OCR + residual sensitive text detection on sanitized PNG
@@ -2557,16 +2815,42 @@ export async function processUnifiedObservation(
 
     onProgress?.({ stage: 'consistency_check', label: 'Running final metadata zero-leak audit' });
 
-    // Pre-commit privacy check on metadata & raw channel notes BEFORE committing session generation
+    // Pre-commit immutable snapshot check so invalid/cyclic/accessor adapter payloads
+    // fail closed BEFORE advancing the committed session generation (R4.2.1-AUD-01).
+    const preCommitTreeSnap = createImmutableJsonSnapshot(a11yRes.sanitizedTree);
+    const preCommitCombinedSnap = createImmutableJsonSnapshot(combinedDetectionMetadata);
+    const preCommitVisualSnap = createImmutableJsonSnapshot(visualVerification);
+    const preCommitAccessibilitySnap = createImmutableJsonSnapshot(accessibilityVerification);
+    const preCommitResidualSnap = createImmutableJsonSnapshot(residualEval.summary);
+
+    if (
+      !preCommitTreeSnap.ok ||
+      !preCommitCombinedSnap.ok ||
+      !preCommitVisualSnap.ok ||
+      !preCommitAccessibilitySnap.ok ||
+      !preCommitResidualSnap.ok
+    ) {
+      return buildSnapshotFailureResult({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        policyVersion: safePolicyVersion,
+        policyFingerprint: policySnapshot.fingerprint,
+        generationId,
+        startMs,
+      });
+    }
+
+    // Pre-commit privacy check on frozen metadata snapshots & raw channel notes BEFORE committing session generation
     const preCommitAudit = verifyGatewayMetadataIsPrivacySafe({
       sessionId: safeSessionId,
       observationId: safeObservationId,
       capturedAt: safeCapturedAt,
       policyVersion: safePolicyVersion,
-      combinedDetectionMetadata,
-      visualNote: visualVerification.safeNote,
-      accessibilityNote: accessibilityVerification.safeNote,
-      residualOcrNote: residualEval.summary.note,
+      combinedDetectionMetadata: preCommitCombinedSnap.value,
+      visualNote: preCommitVisualSnap.value.safeNote,
+      accessibilityNote: preCommitAccessibilitySnap.value.safeNote,
+      residualOcrNote: preCommitResidualSnap.value.note,
       safeErrorMetadata: null,
       rawChannelNotes: rawChannelNotesToAudit,
     });
@@ -2580,10 +2864,10 @@ export async function processUnifiedObservation(
         generationId,
         status: 'FAILED',
         startMs,
-        visualVerification,
-        accessibilityVerification,
-        combinedDetectionMetadata,
-        residualOcrVerification: residualEval.summary,
+        visualVerification: preCommitVisualSnap.value,
+        accessibilityVerification: preCommitAccessibilitySnap.value,
+        combinedDetectionMetadata: preCommitCombinedSnap.value,
+        residualOcrVerification: preCommitResidualSnap.value,
         rawChannelNotesToAudit,
         error: {
           code: 'METADATA_LEAK_DETECTED',
@@ -2627,14 +2911,15 @@ export async function processUnifiedObservation(
       exportable: true,
       startMs,
       sanitizedImage,
-      sanitizedAccessibilityTree: a11yRes.sanitizedTree,
-      combinedDetectionMetadata,
-      visualVerification,
-      accessibilityVerification,
-      residualOcrVerification: residualEval.summary,
+      sanitizedAccessibilityTree: preCommitTreeSnap.value,
+      combinedDetectionMetadata: preCommitCombinedSnap.value,
+      visualVerification: preCommitVisualSnap.value,
+      accessibilityVerification: preCommitAccessibilitySnap.value,
+      residualOcrVerification: preCommitResidualSnap.value,
       safeErrorMetadata: null,
       rawChannelNotesToAudit,
       internalVerifiedImageRecord,
+      issuingRegistry: registry,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
@@ -2664,7 +2949,10 @@ export function canExportUnifiedObservation(
   registry: SessionGenerationRegistry
 ): boolean {
   if (!result) return false;
+  if (!(registry instanceof SessionGenerationRegistry)) return false;
   if (!isGatewayVerifiedResult(result)) return false;
+  const record = verifiedUnifiedResults.get(result);
+  if (!record || record.registry !== registry) return false;
   if (!isGatewayVerifiedSanitizedImage(result.sanitizedImage)) return false;
   if (result.verificationStatus !== 'VERIFIED') return false;
   if (!result.verified || !result.exportable) return false;
