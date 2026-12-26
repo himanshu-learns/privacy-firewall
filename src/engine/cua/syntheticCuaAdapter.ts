@@ -1,5 +1,9 @@
 import { ACCESSIBILITY_SAMPLES } from '../accessibility/samples';
-import type { AccessibilityEngineAdapter, UnifiedObservationResult, VisualEngineAdapter } from '../gateway/types';
+import type {
+  AccessibilityEngineAdapter,
+  UnifiedObservationResult,
+  VisualEngineAdapter,
+} from '../gateway/types';
 import {
   generateOpaqueUuidV4,
   validateOpaqueUuidV4Identifier,
@@ -13,7 +17,7 @@ import {
 } from '../gateway/unifiedGateway';
 import { DEFAULT_PRIVACY_POLICY } from '../types';
 import type { PrivacyPolicyConfig, SourceImagePayload } from '../types';
-import { authorizeAndDispatchToModel } from './modelDispatch';
+import { commitAuthorizedObservationToSink } from './modelDispatch';
 import type {
   CuaAdapter,
   CuaAdapterConnectionState,
@@ -26,6 +30,40 @@ import type {
   CuaProcessAndDispatchOutcome,
   CuaSafeError,
 } from './types';
+
+const DEFAULT_MAX_OBSERVATIONS_PER_SESSION = 512;
+const HARD_MAX_OBSERVATIONS_PER_SESSION = 4096;
+
+const ENVELOPE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'sessionId',
+  'observationId',
+  'capturedAt',
+  'policyVersion',
+  'policy',
+  'screenshot',
+  'accessibility',
+  'accessibilityOptions',
+  'timeoutMs',
+  'signal',
+]);
+
+const CHANNEL_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'sessionId',
+  'observationId',
+  'capturedAt',
+  'payload',
+]);
+
+/**
+ * Module-private symbol ensuring test adapter overrides can NEVER be passed
+ * through the public `new SyntheticCuaAdapter(options)` constructor (CUA-AUD-06).
+ */
+const INTERNAL_TEST_OVERRIDE_KEY = Symbol('synthetic_cua_internal_test_override');
+
+interface InternalAdapterOverrides {
+  readonly visualAdapter?: VisualEngineAdapter;
+  readonly accessibilityAdapter?: AccessibilityEngineAdapter;
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -53,7 +91,7 @@ function makeRejectedObservation(params: {
   error: CuaSafeError;
   gatewayStatus?: CuaObservationOutcome['gatewayStatus'];
   captureStatus?: CuaObservationOutcome['captureStatus'];
-  result?: UnifiedObservationResult | null;
+  sanitizationStatus?: CuaObservationOutcome['sanitizationStatus'];
 }): CuaObservationOutcome {
   return Object.freeze({
     syntheticOnly: true,
@@ -62,34 +100,167 @@ function makeRejectedObservation(params: {
     capturedAt: params.capturedAt,
     captureStatus: params.captureStatus ?? 'REJECTED',
     gatewayStatus: params.gatewayStatus ?? 'NOT_RUN',
-    sanitizationStatus: params.result?.sanitizedImage ? 'WITHHELD' : 'NOT_RUN',
+    sanitizationStatus: params.sanitizationStatus ?? 'NOT_RUN',
     dispatchAuthorization: 'BLOCKED',
-    result: params.result ?? null,
+    // CUA-AUD-07: Never attach stale or withheld UnifiedObservationResult payloads on blocked outcomes.
+    result: null,
     error: params.error,
     processingDurationMs: Math.max(0, Math.round(nowMs() - params.startMs)),
   });
 }
 
-export interface SyntheticCuaAdapterDeps extends CuaAdapterOptions {
-  /** Optional adapter overrides for deterministic unit/scenario testing only. */
-  readonly visualAdapter?: VisualEngineAdapter;
-  readonly accessibilityAdapter?: AccessibilityEngineAdapter;
+function validateCanonicalUuidV4(
+  value: unknown,
+  fieldName: 'sessionId' | 'observationId'
+): { ok: true; value: string } | { ok: false; message: string } {
+  const check = validateOpaqueUuidV4Identifier(value, fieldName);
+  if (!check.ok) {
+    return { ok: false, message: check.message };
+  }
+  return { ok: true, value: check.value.toLowerCase() };
 }
 
 /**
- * Observation-only Synthetic CUA Adapter (Phase 1 prototype).
+ * Reads own data properties from a plain object against a strict key allowlist
+ * WITHOUT invoking getters/accessors, and rejects symbols, extra keys, or
+ * non-plain prototypes (CUA-AUD-03).
+ */
+function readStrictPlainObjectData(
+  value: unknown,
+  allowedKeys: ReadonlySet<string>,
+  label: string
+): { ok: true; data: Record<string, unknown> } | { ok: false; message: string } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, message: `${label} must be a plain object.` };
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return { ok: false, message: `${label} must be a plain object without custom prototypes.` };
+  }
+  if (Object.getOwnPropertySymbols(value).length > 0) {
+    return { ok: false, message: `${label} contains disallowed symbol properties.` };
+  }
+
+  const data: Record<string, unknown> = Object.create(null);
+  const names = Object.getOwnPropertyNames(value);
+  for (const name of names) {
+    if (!allowedKeys.has(name)) {
+      return { ok: false, message: `${label} contains an unrecognized property.` };
+    }
+    const desc = Object.getOwnPropertyDescriptor(value, name);
+    if (!desc) continue;
+    if (desc.get || desc.set) {
+      return { ok: false, message: `${label} must not define getter or setter accessors.` };
+    }
+    data[name] = desc.value;
+  }
+
+  return { ok: true, data };
+}
+
+/**
+ * Rejects accessors or symbol keys on nested input records (e.g. policy or
+ * accessibilityOptions) without invoking untrusted getters.
+ */
+function hasUnsafeDescriptorOrSymbol(value: unknown, seen = new WeakSet<object>(), depth = 0): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  if (depth > 8) return true;
+  if (seen.has(value)) return false;
+  seen.add(value);
+
+  if (Object.getOwnPropertySymbols(value).length > 0) {
+    return true;
+  }
+  for (const name of Object.getOwnPropertyNames(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, name);
+    if (!desc) continue;
+    if (desc.get || desc.set) return true;
+    if (hasUnsafeDescriptorOrSymbol(desc.value, seen, depth + 1)) return true;
+  }
+  return false;
+}
+
+function validateChannelEnvelope(
+  raw: unknown,
+  label: 'screenshot channel' | 'accessibility channel',
+  expected: { sessionId: string; observationId: string; capturedAt: string },
+  allowNullPayload: boolean
+):
+  | { ok: true; payload: unknown }
+  | { ok: false; code: CuaSafeError['code']; message: string } {
+  const strict = readStrictPlainObjectData(raw, CHANNEL_ALLOWED_KEYS, label);
+  if (!strict.ok) {
+    return { ok: false, code: 'INVALID_CAPTURE_ENVELOPE', message: strict.message };
+  }
+
+  const sessionCheck = validateCanonicalUuidV4(strict.data.sessionId, 'sessionId');
+  if (!sessionCheck.ok) {
+    return { ok: false, code: 'INVALID_OBSERVATION_METADATA', message: sessionCheck.message };
+  }
+  const obsCheck = validateCanonicalUuidV4(strict.data.observationId, 'observationId');
+  if (!obsCheck.ok) {
+    return { ok: false, code: 'INVALID_OBSERVATION_METADATA', message: obsCheck.message };
+  }
+  const capturedCheck = validateSafeCapturedAt(strict.data.capturedAt);
+  if (!capturedCheck.ok) {
+    return { ok: false, code: 'INVALID_CAPTURE_ENVELOPE', message: capturedCheck.message };
+  }
+
+  if (
+    sessionCheck.value !== expected.sessionId ||
+    obsCheck.value !== expected.observationId ||
+    capturedCheck.value !== expected.capturedAt
+  ) {
+    return {
+      ok: false,
+      code: 'CROSS_SESSION_MISMATCH',
+      message:
+        'Atomic CUA observation rejected: screenshot and accessibility channels must match the same canonical sessionId, observationId, and capturedAt timestamp.',
+    };
+  }
+
+  const payload = strict.data.payload;
+  if (payload === undefined || (!allowNullPayload && payload === null) || payload === null) {
+    return {
+      ok: false,
+      code:
+        label === 'screenshot channel'
+          ? 'MISSING_VISUAL_INPUT'
+          : 'MISSING_ACCESSIBILITY_INPUT',
+      message: `Atomic CUA observation rejected: ${label} payload is missing.`,
+    };
+  }
+
+  return { ok: true, payload };
+}
+
+function normalizeMaxObservations(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_MAX_OBSERVATIONS_PER_SESSION;
+  if (!Number.isInteger(value) || value < 1 || value > HARD_MAX_OBSERVATIONS_PER_SESSION) {
+    return DEFAULT_MAX_OBSERVATIONS_PER_SESSION;
+  }
+  return value;
+}
+
+/**
+ * Observation-only Synthetic CUA Adapter (Phase 1.1 hardened prototype).
  *
  * Security invariants:
  * - Owns a hard-private `#registry` (`SessionGenerationRegistry`) that is never
  *   exposed or injectable by callers.
- * - Strictly requires RFC 4122 UUIDv4 `sessionId` and `observationId` via
- *   `validateOpaqueUuidV4Identifier()` at the boundary (never substitutes
- *   `obs_synth_local_*` display IDs).
- * - Enforces atomic capture: screenshot and accessibility envelopes must both be
- *   present and share the exact same `sessionId` and `observationId`.
- * - Routes every observation through the authoritative `processUnifiedObservation()`
- *   gateway and authorizes dispatch exclusively via
- *   `canExportUnifiedObservation(result, this.#registry)`.
+ * - Production constructor accepts ONLY `CuaAdapterOptions` (no `visualAdapter`
+ *   or `accessibilityAdapter` overrides; test overrides live strictly behind an
+ *   internal module symbol and `src/engine/cua/testing.ts`).
+ * - Strictly requires RFC 4122 UUIDv4 `sessionId` and `observationId`, normalized
+ *   to canonical lowercase at the boundary.
+ * - Rejects duplicate active `startSession()` calls with `SESSION_ALREADY_ACTIVE`.
+ * - Enforces strict own-key allowlists (no extra keys, symbols, or getters) and
+ *   per-channel `capturedAt` identity equality across screenshot + accessibility.
+ * - Enforces bounded, fail-closed duplicate `observationId` replay rejection per
+ *   active session synchronously before calling the gateway.
+ * - Routes every observation through `processUnifiedObservation()` and commits
+ *   only via the unforgeable single-use capability hook in `modelDispatch.ts`.
+ * - Withholds `result` (`null`) whenever final authorization fails.
  * - Does NOT connect to real OS apps, external CUA providers, or LLMs.
  */
 export class SyntheticCuaAdapter implements CuaAdapter {
@@ -98,18 +269,46 @@ export class SyntheticCuaAdapter implements CuaAdapter {
   // Hard ECMAScript private registry — never returned, never caller-injectable.
   readonly #registry = new SessionGenerationRegistry();
   readonly #activeSessions = new Set<string>();
+  readonly #seenObservations = new Map<string, Set<string>>();
   readonly #inFlightControllers = new Map<string, Set<AbortController>>();
+  readonly #maxObservationsPerSession: number;
   readonly #visualAdapter?: VisualEngineAdapter;
   readonly #accessibilityAdapter?: AccessibilityEngineAdapter;
   readonly #onProgress?: CuaAdapterOptions['onProgress'];
   readonly #onAudit?: CuaAdapterOptions['onAudit'];
   #disposed = false;
 
-  constructor(deps: SyntheticCuaAdapterDeps = {}) {
-    this.#visualAdapter = deps.visualAdapter;
-    this.#accessibilityAdapter = deps.accessibilityAdapter;
-    this.#onProgress = deps.onProgress;
-    this.#onAudit = deps.onAudit;
+  constructor(options: CuaAdapterOptions = {}) {
+    // Only extract strictly allowlisted lifecycle callbacks; ignore any extra injected fields.
+    const onProgress =
+      options && typeof options === 'object' ? Object.getOwnPropertyDescriptor(options, 'onProgress') : undefined;
+    const onAudit =
+      options && typeof options === 'object' ? Object.getOwnPropertyDescriptor(options, 'onAudit') : undefined;
+    const maxObs =
+      options && typeof options === 'object'
+        ? Object.getOwnPropertyDescriptor(options, 'maxObservationsPerSession')
+        : undefined;
+
+    this.#onProgress =
+      onProgress && !onProgress.get && typeof onProgress.value === 'function'
+        ? (onProgress.value as CuaAdapterOptions['onProgress'])
+        : undefined;
+    this.#onAudit =
+      onAudit && !onAudit.get && typeof onAudit.value === 'function'
+        ? (onAudit.value as CuaAdapterOptions['onAudit'])
+        : undefined;
+    this.#maxObservationsPerSession = normalizeMaxObservations(
+      maxObs && !maxObs.get && typeof maxObs.value === 'number' ? maxObs.value : undefined
+    );
+
+    const internalOverrides =
+      options && typeof options === 'object'
+        ? ((options as Record<symbol, unknown>)[INTERNAL_TEST_OVERRIDE_KEY] as
+            | InternalAdapterOverrides
+            | undefined)
+        : undefined;
+    this.#visualAdapter = internalOverrides?.visualAdapter;
+    this.#accessibilityAdapter = internalOverrides?.accessibilityAdapter;
   }
 
   #emitAudit(entry: Omit<CuaAuditEntry, 'timestamp'>): void {
@@ -141,7 +340,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
 
     let sessionId: string;
     if (requestedSessionId !== undefined) {
-      const check = validateOpaqueUuidV4Identifier(requestedSessionId, 'sessionId');
+      const check = validateCanonicalUuidV4(requestedSessionId, 'sessionId');
       if (!check.ok) {
         this.#emitAudit({
           event: 'OBSERVATION_REJECTED',
@@ -168,10 +367,30 @@ export class SyntheticCuaAdapter implements CuaAdapter {
           ),
         };
       }
-      sessionId = generated;
+      sessionId = generated.toLowerCase();
+    }
+
+    // CUA-AUD-04: Reject duplicate startSession() on an already active session.
+    if (this.#activeSessions.has(sessionId)) {
+      this.#emitAudit({
+        event: 'OBSERVATION_REJECTED',
+        sessionId,
+        observationId: null,
+        reasonCode: 'SESSION_ALREADY_ACTIVE',
+        summary: 'Rejected duplicate session start: sessionId is already active.',
+      });
+      return {
+        ok: false,
+        error: makeError(
+          'SESSION_ALREADY_ACTIVE',
+          'session',
+          'Synthetic CUA sessionId is already active on this adapter.'
+        ),
+      };
     }
 
     this.#activeSessions.add(sessionId);
+    this.#seenObservations.set(sessionId, new Set());
     this.#emitAudit({
       event: 'SESSION_STARTED',
       sessionId,
@@ -183,16 +402,16 @@ export class SyntheticCuaAdapter implements CuaAdapter {
   }
 
   /**
-   * Generates a fresh UUIDv4 observationId strictly via Web Crypto CSPRNG.
-   * Returns `null` if CSPRNG is unavailable (never falls back to `Math.random`
-   * or `obs_synth_local_*` display IDs).
+   * Generates a fresh canonical lowercase UUIDv4 observationId strictly via
+   * Web Crypto CSPRNG. Returns `null` if CSPRNG is unavailable.
    */
   generateObservationId(): string | null {
-    return generateOpaqueUuidV4();
+    const id = generateOpaqueUuidV4();
+    return id ? id.toLowerCase() : null;
   }
 
   invalidateSession(sessionId: string): boolean {
-    const check = validateOpaqueUuidV4Identifier(sessionId, 'sessionId');
+    const check = validateCanonicalUuidV4(sessionId, 'sessionId');
     if (!check.ok) return false;
 
     const controllers = this.#inFlightControllers.get(check.value);
@@ -203,6 +422,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
     }
 
     this.#registry.invalidateSession(check.value);
+    this.#seenObservations.delete(check.value);
     const existed = this.#activeSessions.delete(check.value);
     if (existed) {
       this.#emitAudit({
@@ -239,10 +459,13 @@ export class SyntheticCuaAdapter implements CuaAdapter {
     signal?: AbortSignal
   ): boolean {
     if (this.#disposed || signal?.aborted || !result) return false;
-    if (!this.#activeSessions.has(result.sessionId)) return false;
-    const sessionCheck = validateOpaqueUuidV4Identifier(result.sessionId, 'sessionId');
-    const obsCheck = validateOpaqueUuidV4Identifier(result.observationId, 'observationId');
+    const sessionCheck = validateCanonicalUuidV4(result.sessionId, 'sessionId');
+    const obsCheck = validateCanonicalUuidV4(result.observationId, 'observationId');
     if (!sessionCheck.ok || !obsCheck.ok) return false;
+    if (sessionCheck.value !== result.sessionId || obsCheck.value !== result.observationId) {
+      return false;
+    }
+    if (!this.#activeSessions.has(sessionCheck.value)) return false;
     return canExportUnifiedObservation(result, this.#registry);
   }
 
@@ -263,22 +486,29 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       });
     }
 
-    if (!envelope || typeof envelope !== 'object') {
+    // 1. Strict own-key allowlist on top-level capture envelope (no extra keys, symbols, or getters)
+    const strictEnv = readStrictPlainObjectData(envelope, ENVELOPE_ALLOWED_KEYS, 'capture envelope');
+    if (!strictEnv.ok) {
+      this.#emitAudit({
+        event: 'OBSERVATION_REJECTED',
+        sessionId: null,
+        observationId: null,
+        reasonCode: 'INVALID_CAPTURE_ENVELOPE',
+        summary: 'Observation rejected: capture envelope failed strict schema validation.',
+      });
       return makeRejectedObservation({
         sessionId: '',
         observationId: '',
         capturedAt: '',
         startMs,
-        error: makeError(
-          'INVALID_CAPTURE_ENVELOPE',
-          'capture',
-          'CUA capture envelope must be a valid object.'
-        ),
+        error: makeError('INVALID_CAPTURE_ENVELOPE', 'capture', strictEnv.message),
       });
     }
 
-    // 1. Strict UUIDv4 boundary enforcement for both sessionId and observationId
-    const sessionCheck = validateOpaqueUuidV4Identifier(envelope.sessionId, 'sessionId');
+    const envData = strictEnv.data;
+
+    // 2. Strict canonical lowercase UUIDv4 validation for sessionId and observationId
+    const sessionCheck = validateCanonicalUuidV4(envData.sessionId, 'sessionId');
     if (!sessionCheck.ok) {
       this.#emitAudit({
         event: 'OBSERVATION_REJECTED',
@@ -296,7 +526,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       });
     }
 
-    const obsCheck = validateOpaqueUuidV4Identifier(envelope.observationId, 'observationId');
+    const obsCheck = validateCanonicalUuidV4(envData.observationId, 'observationId');
     if (!obsCheck.ok) {
       this.#emitAudit({
         event: 'OBSERVATION_REJECTED',
@@ -317,8 +547,8 @@ export class SyntheticCuaAdapter implements CuaAdapter {
     const safeSessionId = sessionCheck.value;
     const safeObservationId = obsCheck.value;
 
-    // 2. Validate capture timestamp & policyVersion
-    const capturedAtCheck = validateSafeCapturedAt(envelope.capturedAt);
+    // 3. Validate capture timestamp, policyVersion, and nested metadata objects without invoking getters
+    const capturedAtCheck = validateSafeCapturedAt(envData.capturedAt);
     if (!capturedAtCheck.ok) {
       this.#emitAudit({
         event: 'OBSERVATION_REJECTED',
@@ -335,19 +565,69 @@ export class SyntheticCuaAdapter implements CuaAdapter {
         error: makeError('INVALID_OBSERVATION_METADATA', 'capture', capturedAtCheck.message),
       });
     }
+    const safeCapturedAt = capturedAtCheck.value;
 
-    const policyVerCheck = validateSafeIdentifier(envelope.policyVersion, 'policyVersion');
+    const policyVerCheck = validateSafeIdentifier(envData.policyVersion, 'policyVersion');
     if (!policyVerCheck.ok) {
       return makeRejectedObservation({
         sessionId: safeSessionId,
         observationId: safeObservationId,
-        capturedAt: capturedAtCheck.value,
+        capturedAt: safeCapturedAt,
         startMs,
         error: makeError('INVALID_OBSERVATION_METADATA', 'capture', policyVerCheck.message),
       });
     }
 
-    // 3. Require an active session owned by this adapter
+    if (
+      hasUnsafeDescriptorOrSymbol(envData.policy) ||
+      hasUnsafeDescriptorOrSymbol(envData.accessibilityOptions)
+    ) {
+      return makeRejectedObservation({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        startMs,
+        error: makeError(
+          'INVALID_CAPTURE_ENVELOPE',
+          'capture',
+          'Observation rejected: policy or accessibilityOptions contain unsafe accessors or symbol keys.'
+        ),
+      });
+    }
+
+    const signal = envData.signal instanceof AbortSignal ? envData.signal : undefined;
+    if (envData.signal !== undefined && !signal) {
+      return makeRejectedObservation({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        startMs,
+        error: makeError(
+          'INVALID_CAPTURE_ENVELOPE',
+          'capture',
+          'Observation rejected: signal must be an AbortSignal instance when provided.'
+        ),
+      });
+    }
+
+    if (
+      envData.timeoutMs !== undefined &&
+      (typeof envData.timeoutMs !== 'number' || !Number.isFinite(envData.timeoutMs) || envData.timeoutMs <= 0)
+    ) {
+      return makeRejectedObservation({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        startMs,
+        error: makeError(
+          'INVALID_CAPTURE_ENVELOPE',
+          'capture',
+          'Observation rejected: timeoutMs must be a positive finite number when provided.'
+        ),
+      });
+    }
+
+    // 4. Require an active session owned by this adapter
     if (!this.#activeSessions.has(safeSessionId)) {
       this.#emitAudit({
         event: 'OBSERVATION_REJECTED',
@@ -359,7 +639,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       return makeRejectedObservation({
         sessionId: safeSessionId,
         observationId: safeObservationId,
-        capturedAt: capturedAtCheck.value,
+        capturedAt: safeCapturedAt,
         startMs,
         error: makeError(
           'SESSION_NOT_ACTIVE',
@@ -369,8 +649,8 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       });
     }
 
-    // 4. Atomic channel presence and cross-session identity verification
-    if (!envelope.screenshot || !envelope.screenshot.payload) {
+    // 5. Strict atomic channel presence, allowlists, canonical IDs, and timestamp equality
+    if (envData.screenshot === null || envData.screenshot === undefined) {
       this.#emitAudit({
         event: 'OBSERVATION_REJECTED',
         sessionId: safeSessionId,
@@ -381,7 +661,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       return makeRejectedObservation({
         sessionId: safeSessionId,
         observationId: safeObservationId,
-        capturedAt: capturedAtCheck.value,
+        capturedAt: safeCapturedAt,
         startMs,
         error: makeError(
           'MISSING_VISUAL_INPUT',
@@ -391,7 +671,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       });
     }
 
-    if (!envelope.accessibility || envelope.accessibility.payload === null || envelope.accessibility.payload === undefined) {
+    if (envData.accessibility === null || envData.accessibility === undefined) {
       this.#emitAudit({
         event: 'OBSERVATION_REJECTED',
         sessionId: safeSessionId,
@@ -402,7 +682,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       return makeRejectedObservation({
         sessionId: safeSessionId,
         observationId: safeObservationId,
-        capturedAt: capturedAtCheck.value,
+        capturedAt: safeCapturedAt,
         startMs,
         error: makeError(
           'MISSING_ACCESSIBILITY_INPUT',
@@ -412,33 +692,59 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       });
     }
 
-    if (
-      envelope.screenshot.sessionId !== safeSessionId ||
-      envelope.accessibility.sessionId !== safeSessionId ||
-      envelope.screenshot.observationId !== safeObservationId ||
-      envelope.accessibility.observationId !== safeObservationId
-    ) {
+    const expectedChannelIdentity = {
+      sessionId: safeSessionId,
+      observationId: safeObservationId,
+      capturedAt: safeCapturedAt,
+    };
+
+    const visChannel = validateChannelEnvelope(
+      envData.screenshot,
+      'screenshot channel',
+      expectedChannelIdentity,
+      false
+    );
+    if (!visChannel.ok) {
       this.#emitAudit({
         event: 'OBSERVATION_REJECTED',
         sessionId: safeSessionId,
         observationId: safeObservationId,
-        reasonCode: 'CROSS_SESSION_MISMATCH',
-        summary: 'Observation rejected: channel sessionId/observationId mismatch.',
+        reasonCode: visChannel.code,
+        summary: 'Observation rejected: screenshot channel failed atomic validation.',
       });
       return makeRejectedObservation({
         sessionId: safeSessionId,
         observationId: safeObservationId,
-        capturedAt: capturedAtCheck.value,
+        capturedAt: safeCapturedAt,
         startMs,
-        error: makeError(
-          'CROSS_SESSION_MISMATCH',
-          'capture',
-          'Atomic CUA observation rejected: screenshot and accessibility channels must match the same sessionId and observationId.'
-        ),
+        error: makeError(visChannel.code, 'capture', visChannel.message),
       });
     }
 
-    if (envelope.signal?.aborted) {
+    const a11yChannel = validateChannelEnvelope(
+      envData.accessibility,
+      'accessibility channel',
+      expectedChannelIdentity,
+      false
+    );
+    if (!a11yChannel.ok) {
+      this.#emitAudit({
+        event: 'OBSERVATION_REJECTED',
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        reasonCode: a11yChannel.code,
+        summary: 'Observation rejected: accessibility channel failed atomic validation.',
+      });
+      return makeRejectedObservation({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        startMs,
+        error: makeError(a11yChannel.code, 'capture', a11yChannel.message),
+      });
+    }
+
+    if (signal?.aborted) {
       this.#emitAudit({
         event: 'OBSERVATION_REJECTED',
         sessionId: safeSessionId,
@@ -449,7 +755,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       return makeRejectedObservation({
         sessionId: safeSessionId,
         observationId: safeObservationId,
-        capturedAt: capturedAtCheck.value,
+        capturedAt: safeCapturedAt,
         startMs,
         error: makeError(
           'PROCESSING_CANCELLED',
@@ -459,10 +765,59 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       });
     }
 
-    // 5. Link caller signal to an adapter-scoped controller so invalidateSession()/dispose() aborts cleanly
+    // 6. Synchronous bounded duplicate observationId protection (CUA-AUD-03)
+    // Recorded synchronously before the first `await` so concurrent duplicates cannot both enter.
+    let seenSet = this.#seenObservations.get(safeSessionId);
+    if (!seenSet) {
+      seenSet = new Set();
+      this.#seenObservations.set(safeSessionId, seenSet);
+    }
+    if (seenSet.has(safeObservationId)) {
+      this.#emitAudit({
+        event: 'OBSERVATION_REJECTED',
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        reasonCode: 'DUPLICATE_OBSERVATION_ID',
+        summary: 'Observation rejected: duplicate observationId replayed in active session.',
+      });
+      return makeRejectedObservation({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        startMs,
+        error: makeError(
+          'DUPLICATE_OBSERVATION_ID',
+          'capture',
+          'Observation rejected: observationId has already been submitted in this session.'
+        ),
+      });
+    }
+    if (seenSet.size >= this.#maxObservationsPerSession) {
+      this.#emitAudit({
+        event: 'OBSERVATION_REJECTED',
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        reasonCode: 'OBSERVATION_LIMIT_REACHED',
+        summary: 'Observation rejected: session observation tracking capacity reached (fail-closed).',
+      });
+      return makeRejectedObservation({
+        sessionId: safeSessionId,
+        observationId: safeObservationId,
+        capturedAt: safeCapturedAt,
+        startMs,
+        error: makeError(
+          'OBSERVATION_LIMIT_REACHED',
+          'session',
+          'Observation rejected: maximum tracked observations for this session reached; start a new session.'
+        ),
+      });
+    }
+    seenSet.add(safeObservationId);
+
+    // 7. Link caller signal to an adapter-scoped controller so invalidateSession()/dispose() aborts cleanly
     const runController = new AbortController();
     const onExternalAbort = () => runController.abort();
-    envelope.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
     this.#trackController(safeSessionId, runController);
 
     try {
@@ -470,13 +825,16 @@ export class SyntheticCuaAdapter implements CuaAdapter {
         {
           sessionId: safeSessionId,
           observationId: safeObservationId,
-          capturedAt: capturedAtCheck.value,
+          capturedAt: safeCapturedAt,
           policyVersion: policyVerCheck.value,
-          policy: envelope.policy,
-          screenshot: envelope.screenshot.payload,
-          accessibilityTree: envelope.accessibility.payload,
-          accessibilityOptions: envelope.accessibilityOptions ?? { strictUnknownFields: true },
-          timeoutMs: envelope.timeoutMs,
+          policy: envData.policy as PrivacyPolicyConfig,
+          screenshot: visChannel.payload as SourceImagePayload,
+          accessibilityTree: a11yChannel.payload,
+          accessibilityOptions:
+            (envData.accessibilityOptions as CuaCaptureEnvelope['accessibilityOptions']) ?? {
+              strictUnknownFields: true,
+            },
+          timeoutMs: envData.timeoutMs as number | undefined,
           signal: runController.signal,
         },
         {
@@ -487,7 +845,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
         }
       );
 
-      // 6. Enforce exact private-registry capability authorization
+      // 8. Enforce exact private-registry capability authorization
       const authorized = this.authorizeResult(result, runController.signal);
       if (!authorized) {
         const failureCode: CuaSafeError['code'] = this.#disposed
@@ -519,18 +877,16 @@ export class SyntheticCuaAdapter implements CuaAdapter {
           summary: `Gateway blocked dispatch (${result.verificationStatus}).`,
         });
 
-        return Object.freeze({
-          syntheticOnly: true,
+        // CUA-AUD-07: Withhold result completely (`null`) so no stale sanitizedImage leaks out.
+        return makeRejectedObservation({
           sessionId: safeSessionId,
           observationId: safeObservationId,
-          capturedAt: capturedAtCheck.value,
+          capturedAt: safeCapturedAt,
+          startMs,
           captureStatus: 'CAPTURED',
           gatewayStatus: result.verificationStatus,
           sanitizationStatus: 'WITHHELD',
-          dispatchAuthorization: 'BLOCKED',
-          result,
           error: makeError(failureCode, 'gateway', failureMessage),
-          processingDurationMs: Math.max(0, Math.round(nowMs() - startMs)),
         });
       }
 
@@ -546,7 +902,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
         syntheticOnly: true,
         sessionId: safeSessionId,
         observationId: safeObservationId,
-        capturedAt: capturedAtCheck.value,
+        capturedAt: safeCapturedAt,
         captureStatus: 'CAPTURED',
         gatewayStatus: 'VERIFIED',
         sanitizationStatus: 'VERIFIED',
@@ -557,28 +913,39 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       });
     } finally {
       this.#untrackController(safeSessionId, runController);
-      envelope.signal?.removeEventListener('abort', onExternalAbort);
+      signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
-  async dispatchVerifiedResult(
+  dispatchVerifiedResult(
     result: UnifiedObservationResult | null,
     sink: CuaModelDispatchSink,
     options?: { signal?: AbortSignal }
-  ): Promise<CuaDispatchOutcome> {
-    const outcome = await authorizeAndDispatchToModel({
+  ): CuaDispatchOutcome {
+    const canonicalSessionId = result
+      ? validateCanonicalUuidV4(result.sessionId, 'sessionId')
+      : ({ ok: false, message: '' } as const);
+    const isSessionActive =
+      canonicalSessionId.ok &&
+      canonicalSessionId.value === result?.sessionId &&
+      this.#activeSessions.has(canonicalSessionId.value);
+
+    const outcome = commitAuthorizedObservationToSink({
       result,
+      registry: this.#registry,
       sink,
-      isAuthorized: (r, sig) => this.authorizeResult(r, sig),
+      isDisposed: this.#disposed,
+      isSessionActive,
       signal: options?.signal,
     });
+
     this.#emitAudit({
       event: outcome.dispatched ? 'DISPATCH_AUTHORIZED' : 'DISPATCH_BLOCKED',
       sessionId: outcome.sessionId || null,
       observationId: outcome.observationId || null,
       reasonCode: outcome.error?.code ?? null,
       summary: outcome.dispatched
-        ? 'Verified sanitized observation dispatched to synthetic in-memory sink.'
+        ? 'Verified sanitized observation committed synchronously to synthetic in-memory sink.'
         : outcome.error?.message ?? 'Model dispatch blocked.',
     });
     return outcome;
@@ -588,6 +955,14 @@ export class SyntheticCuaAdapter implements CuaAdapter {
     envelope: CuaCaptureEnvelope,
     sink: CuaModelDispatchSink
   ): Promise<CuaProcessAndDispatchOutcome> {
+    const signal =
+      envelope && typeof envelope === 'object'
+        ? (() => {
+            const desc = Object.getOwnPropertyDescriptor(envelope, 'signal');
+            return desc && !desc.get && desc.value instanceof AbortSignal ? desc.value : undefined;
+          })()
+        : undefined;
+
     const observation = await this.processObservation(envelope);
     if (observation.dispatchAuthorization !== 'AUTHORIZED' || !observation.result) {
       const dispatch: CuaDispatchOutcome = Object.freeze({
@@ -607,9 +982,19 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       return Object.freeze({ observation, dispatch });
     }
 
-    const dispatch = await this.dispatchVerifiedResult(observation.result, sink, {
-      signal: envelope.signal,
-    });
+    const dispatch = this.dispatchVerifiedResult(observation.result, sink, { signal });
+    // CUA-AUD-07: If final synchronous dispatch failed, withhold result from outer outcome too.
+    if (!dispatch.dispatched) {
+      const withheldObservation = Object.freeze({
+        ...observation,
+        sanitizationStatus: 'WITHHELD' as const,
+        dispatchAuthorization: 'BLOCKED' as const,
+        result: null,
+        error: dispatch.error ?? observation.error,
+      });
+      return Object.freeze({ observation: withheldObservation, dispatch });
+    }
+
     return Object.freeze({ observation, dispatch });
   }
 
@@ -627,6 +1012,7 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       this.#registry.invalidateSession(sessionId);
     }
     this.#activeSessions.clear();
+    this.#seenObservations.clear();
 
     this.#emitAudit({
       event: 'ADAPTER_DISPOSED',
@@ -636,6 +1022,21 @@ export class SyntheticCuaAdapter implements CuaAdapter {
       summary: 'Synthetic CUA adapter disposed and all active sessions invalidated.',
     });
   }
+}
+
+/**
+ * Internal test factory seam — NOT exported from `src/engine/cua/index.ts` or
+ * `src/engine/index.ts`. Only imported by `src/engine/cua/testing.ts` (CUA-AUD-06).
+ */
+export function __createAdapterWithInternalTestOverrides(
+  options: CuaAdapterOptions,
+  overrides: InternalAdapterOverrides
+): SyntheticCuaAdapter {
+  const internalOptions = {
+    ...options,
+    [INTERNAL_TEST_OVERRIDE_KEY]: overrides,
+  } as CuaAdapterOptions;
+  return new SyntheticCuaAdapter(internalOptions);
 }
 
 export type SyntheticCuaScenarioId =
@@ -773,6 +1174,7 @@ export function buildSyntheticScenarioEnvelope(params: {
   scenarioId: SyntheticCuaScenarioId;
   sessionId: string;
   observationId: string;
+  capturedAt?: string;
   otherSessionId?: string;
   screenshot: SourceImagePayload;
   policy?: PrivacyPolicyConfig;
@@ -783,6 +1185,7 @@ export function buildSyntheticScenarioEnvelope(params: {
     scenarioId,
     sessionId,
     observationId,
+    capturedAt = nowIso(),
     otherSessionId,
     screenshot,
     policy = DEFAULT_PRIVACY_POLICY,
@@ -807,19 +1210,25 @@ export function buildSyntheticScenarioEnvelope(params: {
   return {
     sessionId,
     observationId: resolvedObsId,
-    capturedAt: nowIso(),
+    capturedAt,
     policyVersion,
     policy,
     screenshot:
       scenarioId === 'missing_screenshot'
         ? null
-        : { sessionId, observationId: resolvedObsId, payload: screenshot },
+        : {
+            sessionId,
+            observationId: resolvedObsId,
+            capturedAt,
+            payload: screenshot,
+          },
     accessibility:
       scenarioId === 'missing_accessibility'
         ? null
         : {
             sessionId: a11ySessionId,
             observationId: resolvedObsId,
+            capturedAt,
             payload:
               scenarioId === 'review_required'
                 ? strictSample
@@ -828,6 +1237,7 @@ export function buildSyntheticScenarioEnvelope(params: {
                   : cleanTree,
           },
     accessibilityOptions: { strictUnknownFields: true },
+    timeoutMs: undefined,
     signal,
   };
 }

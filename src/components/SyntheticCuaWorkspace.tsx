@@ -23,6 +23,7 @@ import {
   type SyntheticCuaScenarioId,
   type VisualEngineAdapter,
 } from '../engine';
+import { createSyntheticCuaAdapterForTesting } from '../engine/cua/testing';
 
 const MAX_AUDIT_ENTRIES = 25;
 
@@ -265,7 +266,7 @@ export const SyntheticCuaWorkspace: React.FC = () => {
       });
 
       if (selectedScenario === 'ocr_failure') {
-        const failAdapter = new SyntheticCuaAdapter({
+        const failAdapter = createSyntheticCuaAdapterForTesting({
           visualAdapter: makeFailingVisualAdapter(),
           onAudit: appendAudit,
           onProgress: (u) => setProgress(u),
@@ -499,8 +500,25 @@ export const SyntheticCuaWorkspace: React.FC = () => {
             </div>
           )}
 
-          {/* Fail-closed / Authorized banner */}
-          {outcome && disp && disp.authorizationStatus === 'BLOCKED' && (
+          {/* Fail-closed / Review Required / Authorized banner */}
+          {outcome && disp && disp.authorizationStatus === 'BLOCKED' && obs?.gatewayStatus === 'REVIEW_REQUIRED' && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-md border border-[#D97706]/40 bg-[#D97706]/10 px-3.5 py-2.5 text-xs text-[#FCD34D]"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#F59E0B]" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">
+                  Manual Review Required (Withheld) — {disp.error?.code ?? 'UNINSPECTABLE_UNKNOWN_FIELDS'}
+                </div>
+                <div className="opacity-90">
+                  {disp.error?.message ?? 'Observation requires manual review before it can be dispatched.'}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {outcome && disp && disp.authorizationStatus === 'BLOCKED' && obs?.gatewayStatus !== 'REVIEW_REQUIRED' && (
             <div
               role="alert"
               className="flex items-start gap-2.5 rounded-md border border-[#DC2626]/40 bg-[#DC2626]/10 px-3.5 py-2.5 text-xs text-[#FCA5A5]"
@@ -508,7 +526,7 @@ export const SyntheticCuaWorkspace: React.FC = () => {
               <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-[#EF4444]" />
               <div className="space-y-0.5">
                 <div className="font-semibold">
-                  Dispatch Blocked (Fail-Closed) — {disp.error?.code ?? 'DISPATCH_REJECTED'}
+                  {obs?.gatewayStatus === 'FAILED' ? 'Processing Failed (Fail-Closed)' : 'Dispatch Blocked (Fail-Closed)'} — {disp.error?.code ?? 'DISPATCH_REJECTED'}
                 </div>
                 <div className="opacity-90">
                   {disp.error?.message ?? 'Observation was blocked before reaching the model-dispatch sink.'}

@@ -16,6 +16,7 @@ import {
   type SourceImagePayload,
   type VisualEngineAdapter,
 } from '../src/engine/index.ts';
+import { createSyntheticCuaAdapterForTesting } from '../src/engine/cua/testing.ts';
 import { verifyGatewayMetadataIsPrivacySafe } from '../src/engine/gateway/consistencyChecker.ts';
 
 function crc32(buf: Buffer): number {
@@ -157,7 +158,7 @@ function makeA11yAdapter(): AccessibilityEngineAdapter {
 
 test('CUA-1: valid UUIDv4 boundary acceptance and verified sanitized-only dispatch', async () => {
   const audits: CuaAuditEntry[] = [];
-  const adapter = new SyntheticCuaAdapter({
+  const adapter = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter(),
     accessibilityAdapter: makeA11yAdapter(),
     onAudit: (e) => audits.push(e),
@@ -210,7 +211,7 @@ test('CUA-1: valid UUIDv4 boundary acceptance and verified sanitized-only dispat
 });
 
 test('CUA-2: invalid UUIDv4 identifiers (nil, v1, obs_synth_local_*, malformed) fail closed', async () => {
-  const adapter = new SyntheticCuaAdapter({
+  const adapter = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter(),
     accessibilityAdapter: makeA11yAdapter(),
   });
@@ -282,7 +283,7 @@ test('CUA-3: generateOpaqueUuidV4() fails safely on missing, throwing, or malfor
 });
 
 test('CUA-4: atomic channel checks reject missing screenshot, missing tree, and cross-session mismatch', async () => {
-  const adapter = new SyntheticCuaAdapter({
+  const adapter = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter(),
     accessibilityAdapter: makeA11yAdapter(),
   });
@@ -313,11 +314,11 @@ test('CUA-4: atomic channel checks reject missing screenshot, missing tree, and 
 });
 
 test('CUA-5: cross-registry replay and forged/cloned results are rejected by private registry', async () => {
-  const adapterA = new SyntheticCuaAdapter({
+  const adapterA = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter(),
     accessibilityAdapter: makeA11yAdapter(),
   });
-  const adapterB = new SyntheticCuaAdapter({
+  const adapterB = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter(),
     accessibilityAdapter: makeA11yAdapter(),
   });
@@ -364,7 +365,7 @@ test('CUA-6: REVIEW_REQUIRED, OCR failure, residual canary leak, and raw-output 
   const sink = new InMemoryModelDispatchSink();
 
   // REVIEW_REQUIRED
-  const revAdapter = new SyntheticCuaAdapter({
+  const revAdapter = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter(),
     accessibilityAdapter: makeA11yAdapter(),
   });
@@ -385,7 +386,7 @@ test('CUA-6: REVIEW_REQUIRED, OCR failure, residual canary leak, and raw-output 
   revAdapter.dispose();
 
   // OCR Failure
-  const failAdapter = new SyntheticCuaAdapter({
+  const failAdapter = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter({ status: 'FAILED' }),
     accessibilityAdapter: makeA11yAdapter(),
   });
@@ -407,7 +408,7 @@ test('CUA-6: REVIEW_REQUIRED, OCR failure, residual canary leak, and raw-output 
 
   // Residual OCR canary leak (email surviving on sanitized canvas)
   const leakCanary = 'leak.canary@synthetic-example.test';
-  const leakAdapter = new SyntheticCuaAdapter({
+  const leakAdapter = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter({ residualText: leakCanary }),
     accessibilityAdapter: makeA11yAdapter(),
   });
@@ -432,7 +433,7 @@ test('CUA-6: REVIEW_REQUIRED, OCR failure, residual canary leak, and raw-output 
 
 test('CUA-7: stale observation, cancellation, policy invalidation, and adapter disposal', async () => {
   const sink = new InMemoryModelDispatchSink();
-  const adapter = new SyntheticCuaAdapter({
+  const adapter = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter({ delayMs: 40 }),
     accessibilityAdapter: makeA11yAdapter(),
   });
@@ -521,7 +522,7 @@ test('CUA-7: stale observation, cancellation, policy invalidation, and adapter d
 });
 
 test('CUA-8: concurrent sessions isolate cancellation and invalidation independently', async () => {
-  const adapter = new SyntheticCuaAdapter({
+  const adapter = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter({ delayMs: 35 }),
     accessibilityAdapter: makeA11yAdapter(),
   });
@@ -568,7 +569,7 @@ test('CUA-9: high-entropy UUIDv4 IDs do not false-positive in metadata audit whi
   const highEntropyUuidSession = '24c2db7d-457f-4b4c-aec2-99b3849f0b2b';
   const highEntropyUuidObs = '135c5fc1-d106-479c-969e-ce5167773979';
 
-  const adapter = new SyntheticCuaAdapter({
+  const adapter = createSyntheticCuaAdapterForTesting({
     visualAdapter: makeVisualAdapter(),
     accessibilityAdapter: makeA11yAdapter(),
   });
