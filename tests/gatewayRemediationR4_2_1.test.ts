@@ -435,8 +435,8 @@ test('R4.2-AUD-01: downstream UI components enforce unified capability and async
     join(process.cwd(), 'src/components/UnifiedGatewayWorkspace.tsx'),
     'utf8'
   );
-  assert.match(gatewayUi, /isGatewayVerifiedResult\(result\)/);
-  assert.match(gatewayUi, /isGatewayVerifiedSanitizedImage\(result\.sanitizedImage\)/);
+  assert.match(gatewayUi, /canRenderUnifiedObservationPreview\(result,\s*registryRef\.current,\s*isProcessing\)/);
+  assert.match(gatewayUi, /canExportUnifiedObservation\(result,\s*registry\)/);
   assert.doesNotMatch(gatewayUi, /isSafePngDataUriFormat\(/);
 
   const viewportUi = readFileSync(

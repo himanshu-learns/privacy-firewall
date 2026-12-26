@@ -14,9 +14,8 @@ import {
   canExportUnifiedObservation,
   createCanonicalPolicySnapshot,
   DEFAULT_PRIVACY_POLICY,
+  generateOpaqueUuidV4,
   getVerificationStatusCopy,
-  isGatewayVerifiedResult,
-  isGatewayVerifiedSanitizedImage,
   loadImageFileToMemory,
   loadSyntheticCanvasToMemory,
   processUnifiedObservation,
@@ -32,10 +31,50 @@ import { generateSyntheticScreenshot, SYNTHETIC_SAMPLES } from '../engine/synthe
 import { PrivacySettingsPanel } from './PrivacySettingsPanel';
 
 const DEFAULT_SESSION_ID = 'local-gateway-session-1';
+let localSyntheticDisplayCounter = 0;
+
+/**
+ * Generates a synthetic UI display observation ID using Web Crypto UUIDv4 when
+ * available. If CSPRNG is unavailable, returns a clearly marked monotonic local
+ * display ID (never `Math.random()`). Future live CUA adapters must validate
+ * externally supplied UUIDv4 `sessionId` and `observationId` via
+ * `validateOpaqueUuidV4Identifier()` before calling `processUnifiedObservation()`.
+ */
+export function makeLocalDisplayObservationId(): string {
+  const uuid = generateOpaqueUuidV4();
+  if (uuid) {
+    return uuid;
+  }
+  localSyntheticDisplayCounter += 1;
+  return `obs_synth_local_${localSyntheticDisplayCounter}`;
+}
+
+/**
+ * Builds an opaque download filename strictly via Web Crypto UUIDv4 when
+ * available, without falling back to `Math.random()` or caller-supplied IDs.
+ */
+export function buildLocalExportFilename(): string {
+  const uuid = generateOpaqueUuidV4();
+  return uuid
+    ? `sanitized-observation-${uuid.slice(0, 8)}.json`
+    : 'sanitized-observation.json';
+}
+
+/**
+ * Unified preview/export authorization helper (R4.2.2-AUD-NEW-03).
+ * Preview rendering and export share the exact same authoritative gateway
+ * capability, deep immutability, registry identity, and generation freshness check.
+ */
+export function canRenderUnifiedObservationPreview(
+  result: UnifiedObservationResult | null,
+  registry: SessionGenerationRegistry,
+  isProcessing: boolean
+): boolean {
+  return !isProcessing && canExportUnifiedObservation(result, registry);
+}
 
 function makeObservationId(): string {
-  const rand = Math.random().toString(36).slice(2, 8);
-  return `obs_synth_${rand}`;
+  return makeLocalDisplayObservationId();
 }
 
 export const UnifiedGatewayWorkspace: React.FC = () => {
@@ -240,15 +279,11 @@ export const UnifiedGatewayWorkspace: React.FC = () => {
     const blob = new Blob([JSON.stringify(exportBundle, null, 2)], {
       type: 'application/json',
     });
-    const opaqueSuffix =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID().slice(0, 8)
-        : Math.random().toString(36).slice(2, 10);
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    // Never derive download filename from caller-provided observationId
-    link.download = `sanitized-observation-${opaqueSuffix}.json`;
+    // Never derive download filename from caller-provided observationId or Math.random()
+    link.download = buildLocalExportFilename();
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -593,8 +628,7 @@ export const UnifiedGatewayWorkspace: React.FC = () => {
           )}
 
           {result &&
-            isGatewayVerifiedResult(result) &&
-            isGatewayVerifiedSanitizedImage(result.sanitizedImage) &&
+            canRenderUnifiedObservationPreview(result, registryRef.current, isProcessing) &&
             result.sanitizedImage &&
             result.sanitizedAccessibilityTree && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-1">
