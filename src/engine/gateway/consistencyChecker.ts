@@ -10,6 +10,7 @@ import {
   FALLBACK_OBSERVATION_ID,
   FALLBACK_POLICY_VERSION,
   FALLBACK_SESSION_ID,
+  isOpaqueUuidV4,
   validateSafeCapturedAt,
   validateSafeIdentifier,
 } from './observationValidator';
@@ -249,9 +250,20 @@ export function verifyGatewayMetadataIsPrivacySafe(payload: {
     }
   }
 
+  // Strictly validated RFC 4122 UUIDv4 identifiers are opaque 36-char hex+hyphen IDs
+  // with zero free-form text or URL syntax; exclude them from serialized span scanning
+  // so random UUIDv4 entropy (>= 3.6 bits) does not false-positive as an API key,
+  // matching validateSafeIdentifier()'s existing UUID exemption. All non-UUIDv4 values
+  // and all metadata/note/policy fields remain fully scanned.
   const serialized = JSON.stringify({
-    sessionId: payload.sessionId,
-    observationId: payload.observationId,
+    sessionId:
+      payload.sessionId !== undefined && isOpaqueUuidV4(payload.sessionId)
+        ? undefined
+        : payload.sessionId,
+    observationId:
+      payload.observationId !== undefined && isOpaqueUuidV4(payload.observationId)
+        ? undefined
+        : payload.observationId,
     capturedAt: payload.capturedAt,
     policyVersion: payload.policyVersion,
     combinedDetectionMetadata: payload.combinedDetectionMetadata,

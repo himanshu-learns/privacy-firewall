@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Activity,
   BookOpen,
+  Cpu,
   FileSliders,
   GitFork,
   LayoutDashboard,
@@ -15,6 +16,7 @@ export type NavSectionId =
   | 'engine'
   | 'accessibility'
   | 'gateway'
+  | 'cua'
   | 'policies'
   | 'logs'
   | 'docs';
@@ -31,6 +33,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'engine', label: 'Visual Privacy Engine', available: true, icon: ScanEye },
   { id: 'accessibility', label: 'Accessibility Engine', available: true, icon: GitFork },
   { id: 'gateway', label: 'Unified Gateway', available: true, icon: ShieldCheck },
+  { id: 'cua', label: 'Synthetic CUA (Phase 1)', available: true, icon: Cpu },
   { id: 'policies', label: 'Privacy Policies', available: false, icon: FileSliders },
   { id: 'logs', label: 'Activity Logs', available: false, icon: Activity },
   { id: 'docs', label: 'Documentation', available: false, icon: BookOpen },
