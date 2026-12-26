@@ -18,6 +18,52 @@ type PreviewLayoutMode = 'side_by_side' | 'original' | 'sanitized';
 
 export type SanitizedAsyncVerificationState = 'idle' | 'pending' | 'verified' | 'failed';
 
+export interface VerifiedImageTuple {
+  readonly dataUrl: string;
+  readonly blob: Blob;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface BoundAsyncVerificationRecord {
+  readonly status: SanitizedAsyncVerificationState;
+  readonly tuple: VerifiedImageTuple | null;
+}
+
+/**
+ * Requires strict identity/value equality across dataUrl, Blob reference, width,
+ * and height so a previous async verification can never authorize a new image
+ * (R4.2.2-AUD-NEW-01).
+ */
+export function isVerifiedTupleMatch(
+  current: VerifiedImageTuple | null,
+  verified: VerifiedImageTuple | null
+): boolean {
+  if (!current || !verified) return false;
+  return (
+    current.dataUrl === verified.dataUrl &&
+    current.blob === verified.blob &&
+    current.width === verified.width &&
+    current.height === verified.height
+  );
+}
+
+/**
+ * Synchronously resolves the effective async verification state during render.
+ * If the current result tuple differs from the recorded tuple, immediately returns
+ * `'pending'` (never the stale `'verified'` state from the prior result).
+ */
+export function resolveBoundAsyncVerificationState(
+  current: VerifiedImageTuple | null,
+  record: BoundAsyncVerificationRecord
+): SanitizedAsyncVerificationState {
+  if (!current) return 'idle';
+  if (isVerifiedTupleMatch(current, record.tuple)) {
+    return record.status;
+  }
+  return 'pending';
+}
+
 /**
  * Pure presentation helper ensuring the sanitized output caption never reports
  * verified masks while async PNG/Blob verification is pending or has failed (R4.2.1-AUD-06).
@@ -60,63 +106,84 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
 }) => {
   const [layoutMode, setLayoutMode] = useState<PreviewLayoutMode>('side_by_side');
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(false);
-  const [asyncVerificationState, setAsyncVerificationState] =
-    useState<SanitizedAsyncVerificationState>('idle');
+  const [verificationRecord, setVerificationRecord] = useState<BoundAsyncVerificationRecord>({
+    status: 'idle',
+    tuple: null,
+  });
 
+  const currentTuple: VerifiedImageTuple | null =
+    result?.sanitizedDataUrl &&
+    result.sanitizedBlob &&
+    result.sanitizedBlob.type === 'image/png' &&
+    result.verified &&
+    result.verificationStatus === 'VERIFIED' &&
+    isValidImageDimension(result.imageWidth) &&
+    isValidImageDimension(result.imageHeight) &&
+    isSafePngDataUriFormat(result.sanitizedDataUrl)
+      ? {
+          dataUrl: result.sanitizedDataUrl,
+          blob: result.sanitizedBlob,
+          width: result.imageWidth,
+          height: result.imageHeight,
+        }
+      : null;
+
+  const asyncVerificationState = resolveBoundAsyncVerificationState(
+    currentTuple,
+    verificationRecord
+  );
   const isSanitizedAsyncVerified = asyncVerificationState === 'verified';
+
+  const currentDataUrl = currentTuple?.dataUrl ?? null;
+  const currentBlob = currentTuple?.blob ?? null;
+  const currentWidth = currentTuple?.width ?? null;
+  const currentHeight = currentTuple?.height ?? null;
 
   useEffect(() => {
     let cancelled = false;
 
     if (
-      !result?.sanitizedDataUrl ||
-      !result.sanitizedBlob ||
-      result.sanitizedBlob.type !== 'image/png' ||
-      !result.verified ||
-      result.verificationStatus !== 'VERIFIED' ||
-      !isValidImageDimension(result.imageWidth) ||
-      !isValidImageDimension(result.imageHeight) ||
-      !isSafePngDataUriFormat(result.sanitizedDataUrl)
+      currentDataUrl === null ||
+      currentBlob === null ||
+      currentWidth === null ||
+      currentHeight === null
     ) {
-      setAsyncVerificationState('idle');
+      setVerificationRecord({ status: 'idle', tuple: null });
       return () => {
         cancelled = true;
       };
     }
 
-    setAsyncVerificationState('pending');
-
-    const dataUrl = result.sanitizedDataUrl;
-    const blob = result.sanitizedBlob;
-    const width = result.imageWidth;
-    const height = result.imageHeight;
+    const tuple: VerifiedImageTuple = {
+      dataUrl: currentDataUrl,
+      blob: currentBlob,
+      width: currentWidth,
+      height: currentHeight,
+    };
+    setVerificationRecord({ status: 'pending', tuple });
 
     void Promise.all([
-      validateSanitizedPngDataUrlAsync(dataUrl, width, height),
-      blob.arrayBuffer(),
+      validateSanitizedPngDataUrlAsync(tuple.dataUrl, tuple.width, tuple.height),
+      tuple.blob.arrayBuffer(),
     ])
       .then(([validation, blobBuffer]) => {
         if (cancelled) return;
         const bytesMatch = validation.ok && byteArraysEqual(new Uint8Array(blobBuffer), validation.bytes);
-        setAsyncVerificationState(bytesMatch ? 'verified' : 'failed');
+        setVerificationRecord({
+          status: bytesMatch ? 'verified' : 'failed',
+          tuple,
+        });
       })
       .catch(() => {
         if (!cancelled) {
-          setAsyncVerificationState('failed');
+          setVerificationRecord({ status: 'failed', tuple });
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [
-    result?.sanitizedDataUrl,
-    result?.sanitizedBlob,
-    result?.verified,
-    result?.verificationStatus,
-    result?.imageWidth,
-    result?.imageHeight,
-  ]);
+  }, [currentDataUrl, currentBlob, currentWidth, currentHeight]);
 
   const showOriginal = layoutMode === 'side_by_side' || layoutMode === 'original';
   const showSanitized = layoutMode === 'side_by_side' || layoutMode === 'sanitized';

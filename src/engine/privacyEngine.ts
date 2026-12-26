@@ -500,9 +500,14 @@ export async function terminateOcrWorkerIfEpoch(
   options?: { timeoutMs?: number; markTimedOut?: boolean; triggerSignal?: AbortSignal }
 ): Promise<boolean> {
   if (expectedEpoch !== workerEpoch) {
-    // Wait for the in-flight reset of this exact epoch (bounded) without overwriting other epochs.
-    // Returns false because no new reset was initiated for this stale/already-ended epoch.
-    const existingReset = activeResetsByEpoch.get(expectedEpoch);
+    // Wait for the in-flight reset of this exact epoch ONLY if it is not already
+    // quarantined (R4.2.2-AUD-NEW-02). Reuses selectPriorResetToAwait() so known-hung
+    // quarantined epochs never stall cleanup while healthy resets remain awaited.
+    const existingReset = selectPriorResetToAwait(
+      expectedEpoch,
+      activeResetsByEpoch,
+      quarantinedEpochs
+    );
     if (existingReset) {
       await awaitWithTimeout(existingReset, options?.timeoutMs ?? DEFAULT_OCR_RESET_TIMEOUT_MS);
     }
