@@ -19,6 +19,50 @@ export const SAFE_IDENTIFIER_MAX_LENGTH = 128;
 export const SAFE_IDENTIFIER_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Strict RFC 4122 UUIDv4 format for opaque correlation IDs at the future live
+ * CUA (Computer-Use Agent) integration boundary.
+ *
+ * Future CUA integration policy (NOT enforced on existing synthetic demo IDs,
+ * human-readable labels, or accessibility attributes):
+ * - Require opaque CSPRNG UUIDv4 identifiers for `sessionId` and `observationId`
+ *   when accepting observations from a live CUA runtime.
+ * - Retain `validateSafeIdentifier()` and existing heuristic PII detectors as a
+ *   secondary defense-in-depth layer rather than the sole boundary control.
+ */
+export const OPAQUE_UUID_V4_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isOpaqueUuidV4(value: unknown): value is string {
+  return typeof value === 'string' && OPAQUE_UUID_V4_REGEX.test(value);
+}
+
+export function validateOpaqueUuidV4Identifier(
+  value: unknown,
+  fieldName: 'sessionId' | 'observationId'
+): { ok: true; value: string } | { ok: false; code: GatewayFailureReasonCode; message: string } {
+  if (!isOpaqueUuidV4(value)) {
+    return {
+      ok: false,
+      code: 'INVALID_OBSERVATION_METADATA',
+      message: `Future CUA boundary requires an opaque UUIDv4 ${fieldName} identifier.`,
+    };
+  }
+  return { ok: true, value };
+}
+
+/**
+ * Generates an opaque UUIDv4 identifier strictly via Web Crypto CSPRNG.
+ * Returns `null` when `crypto.randomUUID` is unavailable (never falls back to `Math.random`).
+ */
+export function generateOpaqueUuidV4(): string | null {
+  const randomUuid = globalThis.crypto?.randomUUID;
+  if (typeof randomUuid !== 'function') {
+    return null;
+  }
+  return randomUuid.call(globalThis.crypto);
+}
 /**
  * Strict RFC 3339 / ISO-8601 calendar timestamp policy (R4-10 / F-10):
  * - Rejects invalid calendar dates (month 00/13, Feb 31, etc.), hour 24:xx, minute/second 60+.

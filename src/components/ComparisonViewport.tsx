@@ -16,6 +16,31 @@ import {
 
 type PreviewLayoutMode = 'side_by_side' | 'original' | 'sanitized';
 
+export type SanitizedAsyncVerificationState = 'idle' | 'pending' | 'verified' | 'failed';
+
+/**
+ * Pure presentation helper ensuring the sanitized output caption never reports
+ * verified masks while async PNG/Blob verification is pending or has failed (R4.2.1-AUD-06).
+ */
+export function getSanitizedOutputCaption(params: {
+  resultVerified: boolean;
+  redactedCount: number;
+  isProcessing: boolean;
+  asyncVerificationState: SanitizedAsyncVerificationState;
+}): string {
+  const { resultVerified, redactedCount, isProcessing, asyncVerificationState } = params;
+  if (resultVerified && asyncVerificationState === 'verified') {
+    return `${redactedCount} mask${redactedCount === 1 ? '' : 's'} verified`;
+  }
+  if (resultVerified && asyncVerificationState === 'pending') {
+    return 'Verifying…';
+  }
+  if (isProcessing) {
+    return 'Scanning…';
+  }
+  return 'Unverified';
+}
+
 interface ComparisonViewportProps {
   sourceImage: SourceImagePayload | null;
   result: EngineProcessingResult | null;
@@ -35,11 +60,13 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
 }) => {
   const [layoutMode, setLayoutMode] = useState<PreviewLayoutMode>('side_by_side');
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(false);
-  const [isSanitizedAsyncVerified, setIsSanitizedAsyncVerified] = useState(false);
+  const [asyncVerificationState, setAsyncVerificationState] =
+    useState<SanitizedAsyncVerificationState>('idle');
+
+  const isSanitizedAsyncVerified = asyncVerificationState === 'verified';
 
   useEffect(() => {
     let cancelled = false;
-    setIsSanitizedAsyncVerified(false);
 
     if (
       !result?.sanitizedDataUrl ||
@@ -51,10 +78,13 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
       !isValidImageDimension(result.imageHeight) ||
       !isSafePngDataUriFormat(result.sanitizedDataUrl)
     ) {
+      setAsyncVerificationState('idle');
       return () => {
         cancelled = true;
       };
     }
+
+    setAsyncVerificationState('pending');
 
     const dataUrl = result.sanitizedDataUrl;
     const blob = result.sanitizedBlob;
@@ -68,11 +98,11 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
       .then(([validation, blobBuffer]) => {
         if (cancelled) return;
         const bytesMatch = validation.ok && byteArraysEqual(new Uint8Array(blobBuffer), validation.bytes);
-        setIsSanitizedAsyncVerified(bytesMatch);
+        setAsyncVerificationState(bytesMatch ? 'verified' : 'failed');
       })
       .catch(() => {
         if (!cancelled) {
-          setIsSanitizedAsyncVerified(false);
+          setAsyncVerificationState('failed');
         }
       });
 
@@ -293,11 +323,12 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
                   Sanitized Output (Safe for Agent Sharing)
                 </span>
                 <span className="font-mono tabular-nums text-[#8B98A9]">
-                  {result?.verified
-                    ? `${result.redactedCount} mask${result.redactedCount === 1 ? '' : 's'} verified`
-                    : isProcessing
-                      ? 'Scanning…'
-                      : 'Unverified'}
+                  {getSanitizedOutputCaption({
+                    resultVerified: Boolean(result?.verified),
+                    redactedCount: result?.redactedCount ?? 0,
+                    isProcessing,
+                    asyncVerificationState,
+                  })}
                 </span>
               </div>
 
@@ -312,9 +343,11 @@ export const ComparisonViewport: React.FC<ComparisonViewportProps> = ({
                   <div className="aspect-[16/10] flex flex-col items-center justify-center p-8 text-center gap-2">
                     <Lock className="w-5 h-5 text-[#64748B]" />
                     <p className="text-xs font-medium text-[#CBD5E1]">
-                      {isProcessing
-                        ? 'Running local OCR and generating opaque masks…'
-                        : 'Sanitized output unavailable until processing and verification succeed.'}
+                      {asyncVerificationState === 'pending'
+                        ? 'Verifying sanitized PNG integrity…'
+                        : isProcessing
+                          ? 'Running local OCR and generating opaque masks…'
+                          : 'Sanitized output unavailable until processing and verification succeed.'}
                     </p>
                   </div>
                 )}

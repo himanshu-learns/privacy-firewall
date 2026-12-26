@@ -336,6 +336,20 @@ export function selectPriorResetToAwait(
   return resetsByEpoch.get(priorEpoch) ?? null;
 }
 
+/**
+ * Returns only non-quarantined pending worker reset promises (R4.2.1-AUD-05).
+ * Ensures cleanup helpers skip epochs already quarantined after timing out while
+ * continuing to await active resets from healthy/closing epochs.
+ */
+export function selectNonQuarantinedPendingResets(
+  resetsByEpoch: ReadonlyMap<number, Promise<void>>,
+  quarantinedEpochSet: ReadonlySet<number>
+): Promise<void>[] {
+  return Array.from(resetsByEpoch.entries())
+    .filter(([epoch]) => !quarantinedEpochSet.has(epoch))
+    .map(([, task]) => task);
+}
+
 async function getLocalOcrWorker(
   expectedEpoch: number,
   options?: { signal?: AbortSignal; initTimeoutMs?: number }
@@ -503,7 +517,7 @@ export async function terminateOcrWorkerIfEpoch(
 }
 
 export async function awaitPendingOcrReset(timeoutMs = DEFAULT_OCR_RESET_TIMEOUT_MS): Promise<void> {
-  const pending = Array.from(activeResetsByEpoch.values());
+  const pending = selectNonQuarantinedPendingResets(activeResetsByEpoch, quarantinedEpochs);
   if (pending.length === 0) return;
   await awaitWithTimeout(
     Promise.allSettled(pending).then(() => undefined),
@@ -527,9 +541,7 @@ export async function terminateOcrWorker(options?: {
   activeProgressEpoch = -1;
   workerState = options?.markTimedOut ? 'timed_out' : 'resetting';
 
-  const priorResets = Array.from(activeResetsByEpoch.entries())
-    .filter(([epoch]) => !quarantinedEpochs.has(epoch))
-    .map(([, task]) => task);
+  const priorResets = selectNonQuarantinedPendingResets(activeResetsByEpoch, quarantinedEpochs);
 
   const resetTask = (async () => {
     if (priorResets.length > 0) {
