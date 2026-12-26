@@ -54,14 +54,20 @@ export function validateOpaqueUuidV4Identifier(
 
 /**
  * Generates an opaque UUIDv4 identifier strictly via Web Crypto CSPRNG.
- * Returns `null` when `crypto.randomUUID` is unavailable (never falls back to `Math.random`).
+ * Returns `null` when `crypto.randomUUID` is unavailable, throws, or returns a
+ * value that fails `isOpaqueUuidV4()` (never falls back to `Math.random`).
  */
 export function generateOpaqueUuidV4(): string | null {
-  const randomUuid = globalThis.crypto?.randomUUID;
-  if (typeof randomUuid !== 'function') {
+  try {
+    const randomUuid = globalThis.crypto?.randomUUID;
+    if (typeof randomUuid !== 'function') {
+      return null;
+    }
+    const candidate = randomUuid.call(globalThis.crypto);
+    return isOpaqueUuidV4(candidate) ? candidate : null;
+  } catch {
     return null;
   }
-  return randomUuid.call(globalThis.crypto);
 }
 /**
  * Strict RFC 3339 / ISO-8601 calendar timestamp policy (R4-10 / F-10):

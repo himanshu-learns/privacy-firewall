@@ -24,6 +24,7 @@ import {
 } from './engine/syntheticSamples';
 import { AccessibilityWorkspace } from './components/AccessibilityWorkspace';
 import { UnifiedGatewayWorkspace } from './components/UnifiedGatewayWorkspace';
+import { SyntheticCuaWorkspace } from './components/SyntheticCuaWorkspace';
 import { ComingSoonSection } from './components/ComingSoonSection';
 import { ComparisonViewport } from './components/ComparisonViewport';
 import { PrivacyDashboardPanel } from './components/PrivacyDashboardPanel';
@@ -476,6 +477,10 @@ export default function App() {
               <span className="text-xs font-mono text-[#8B98A9] whitespace-nowrap">
                 Unified v0.3 Prototype
               </span>
+            ) : activeSection === 'cua' ? (
+              <span className="text-xs font-mono text-[#F59E0B] whitespace-nowrap">
+                Synthetic CUA Prototype
+              </span>
             ) : (
               <button
                 type="button"
@@ -570,6 +575,8 @@ export default function App() {
             <AccessibilityWorkspace />
           ) : activeSection === 'gateway' ? (
             <UnifiedGatewayWorkspace />
+          ) : activeSection === 'cua' ? (
+            <SyntheticCuaWorkspace />
           ) : (
             <ComingSoonSection
               section={activeSection}
